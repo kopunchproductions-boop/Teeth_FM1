@@ -2,7 +2,8 @@
 /* The synth's interface on the FM-1: pages of four controls (KNOB 1-4, left to right as on the panel), drawn with the
  * material panel (gui/gui.c), and the buttons that move between them.
  *
- *   SELECT       every page in turn          ALGO      section by section
+ *   SELECT       a page's rows: the top row, the row below it, the second row (and its own lower row)
+ *   ALGO         every page in turn
  *   EDIT         oscillators (or grains)     SCL       filters and drive
  *   ENV          envelopes                   LFO       LFOs
  *   ARP          modulation matrix           FX        effects, EQ, clipper
@@ -36,7 +37,7 @@ struct par {
     uint8_t uionly;                       /* moves what the screen shows, not the sound (no "edited" mark) */
 };
 
-#define POOL_N 336                              /* 309 in use */
+#define POOL_N 352                              /* (pool_check counts what is in use) */
 #ifndef FMX_RAMBSS
 #define FMX_RAMBSS
 #endif
@@ -178,8 +179,6 @@ static const char *const N_NOISE[] = {"WHITE", "PINK", "BROWN", "BRIGHT"};
 static const char *const N_OS[] = {"1X", "2X", "4X", "8X"};
 static const int M_OS[] = {1, 2, 4, 8};
 static const char *const N_DIST[] = {"OFF", "SOFT", "HARD", "TUBE", "FOLD", "FUZZ", "RECT", "CRUSH", "CHEB"};
-static const char *const N_DPOS[] = {"PRE", "MID", "POST"};
-static const int M_DPOS[] = {DP_PRE, DP_MID, DP_POST};
 static const char *const N_SERPAR[] = {"SER", "PAR"};
 static const char *const N_SINEWAVE[] = {"SINE", "WAVE"};
 static const char *const N_FMSRC[] = {"SINE", "OSC 2"};
@@ -362,8 +361,6 @@ static void mx_dest_seti(const par_t *p, int k)
 static void mx_dest_text(const par_t *p, char *b, int n) { snprintf(b, (size_t)n, "%s", dest_name(P.mx[ui_msrc][ui_mslot].dest)); }
 static float mx_amt_getf(const par_t *p) { return P.mx[ui_msrc][ui_mslot].amt; }
 static void mx_amt_setf(const par_t *p, float v) { P.mx[ui_msrc][ui_mslot].amt = v; }
-static int order_geti(const par_t *p) { return C.order; }
-static void order_seti(const par_t *p, int k) { C.order = k; }
 static float bpm_getf(const par_t *p) { return g_bpm; }
 static void bpm_setf(const par_t *p, float v) { g_bpm = v; }
 static int fxtype_geti(const par_t *p) { return ((fxslot_p *)p->ctx)->type; }
@@ -381,13 +378,11 @@ static void fx_fix(void)                            /* a sound from before: the 
 {
     if (C.fx[0].type != FX_OFF && C.fx[0].type == C.fx[1].type) C.fx[1].type = FX_OFF;
 }
-static char order_names[24][12];
-static const char *order_np[24];
 
 /* ================================================================== pages */
 enum { G_OSC, G_FILT, G_ENV, G_LFO, G_MTX, G_FX, G_GLO, G_N };
 static const char *const G_NAME[G_N] = {"OSC", "FILTER", "ENV", "LFO", "MATRIX", "FX", "GLOBAL"};
-enum { SY_NONE, SY_WAVE1, SY_WAVE2, SY_FROUTE, SY_GROUTE, SY_FX, SY_LFO1, SY_LFO2, SY_ENV, SY_MTX, SY_MOD, SY_GRAIN, SY_TEXT, SY_SAVE, SY_MIDI, SY_CCMAP, SY_MACRO };
+enum { SY_NONE, SY_WAVE1, SY_WAVE2, SY_FROUTE, SY_GROUTE, SY_FX, SY_LFO1, SY_LFO2, SY_ENV, SY_MTX, SY_MOD, SY_GRAIN, SY_TEXT, SY_SAVE, SY_MIDI, SY_CCMAP, SY_MACRO, SY_SAMPLE };
 enum { EN_BOTH, EN_SUB, EN_GRAN };
 #define NVAR 9
 typedef struct {
@@ -397,8 +392,10 @@ typedef struct {
     par_t *c[NVAR][4];
     const char *text;                                 /* SY_TEXT */
     uint8_t edit;                                     /* an LFO's points being edited: the selected one is marked */
-    uint8_t row2;                                     /* the second row of the page before it (ALGO turns to it) */
-    par_t *lo[4];                                     /* controls in the lower half, where the symbol would be (ALGO reaches them) */
+    uint8_t row2;                                     /* the second row of the page before it (SELECT turns to it) */
+    uint8_t below;                                    /* a row shown in the lower half of the page (or row) before it, in place of the drawing */
+    uint8_t drawn;                                    /* (a lower row) no knobs or switches: its drawing shows what its controls set */
+    par_t *lo[4];                                     /* controls in the lower half, where the symbol would be (SELECT reaches them) */
     const char *lo_title;
     int (*active)(void);                              /* 0: the module this row belongs to is off: the row is not offered */
 } page_t;
@@ -425,35 +422,70 @@ static int v_g2(void) { return ft_of(&FR[3]); }
 static int v_fx0(void) { return C.fx[0].type; }
 static int v_fx1(void) { return C.fx[1].type; }
 
+/* a filter's page: TYPE, CUTOFF and RESO, and below them, in place of the drawing, what its type has besides
+ * (the type's own envelope amount, decay and drive are not offered: the matrix moves the cutoff) */
 static void filter_pages(int k, const char *t1, const char *t2, int group_engine, int (*vf)(void))
 {
     fref_t *r = &FR[k];
-    par_t *type = pE("TYPE", 0, r->gran ? N_GFT : N_FT, r->gran ? 7 : FT_N, 0), *cut, *res, *env, *drive, *decay, *slope;
+    par_t *type = pE("TYPE", 0, r->gran ? N_GFT : N_FT, r->gran ? 7 : FT_N, 0), *cut, *res, *slope, *width;
     page_t *a, *b;
     int v;
     type->geti = ft_geti; type->seti = ft_seti; type->ctx = r;
     cut = pF("CUTOFF", r->cut, 20.0f, 18000.0f, PK_LOG, U_HZ);
     res = pF("RESO", r->res, 0.0f, 1.0f, PK_LIN, U_PCT);
-    env = pF("ENV MOD", r->envmod, -1.0f, 1.0f, PK_LIN, U_NONE);
-    drive = pF("DRIVE", r->drive, 0.25f, 10.0f, PK_LOG, U_X);
-    decay = pF("DECAY", r->decay, 0.01f, 5.0f, PK_LOG, U_S);
     slope = pE("SLOPE", r->slope, N_SLOPE, 2, M_SLOPE);
+    width = pF("WIDTH", r->width, 0.2f, 6.0f, PK_LOG, U_OCT);
     a = addp(t1, G_FILT, SY_FROUTE, group_engine, type, 0, 0, 0);
     b = addp(t2, G_FILT, SY_FROUTE, group_engine, 0, 0, 0, 0);
     if (r->gran) { a->sym = b->sym = SY_GROUTE; }
     a->variant = b->variant = vf;
-    for (v = 1; v < FT_N; v++) var(a, v, type, cut, res, env);
-    var(b, FT_ACID, decay, drive, pF("ACCENT", &P.accamt, 0.0f, 1.0f, PK_LIN, U_PCT), pF("HP", r->hp, 20.0f, 500.0f, PK_LOG, U_HZ));
-    var(b, FT_LP, slope, drive, decay, 0);
-    var(b, FT_HP, slope, drive, decay, 0);
-    var(b, FT_BP, pF("WIDTH", r->width, 0.2f, 6.0f, PK_LOG, U_OCT), slope, drive, decay);
-    var(b, FT_NOTCH, b->c[FT_BP][0], slope, drive, decay);
-    var(b, FT_DNOTCH, b->c[FT_BP][0], pF("SPREAD", r->spread, 0.5f, 6.0f, PK_LOG, U_OCT), drive, decay);
+    for (v = 1; v < FT_N; v++) var(a, v, type, cut, res, 0);
+    var(b, FT_ACID, pF("ACCENT", &P.accamt, 0.0f, 1.0f, PK_LIN, U_PCT), pF("HP", r->hp, 20.0f, 500.0f, PK_LOG, U_HZ), 0, 0);
+    var(b, FT_LP, slope, 0, 0, 0);
+    var(b, FT_HP, slope, 0, 0, 0);
+    var(b, FT_BP, width, slope, 0, 0);
+    var(b, FT_NOTCH, width, slope, 0, 0);
+    var(b, FT_DNOTCH, width, pF("SPREAD", r->spread, 0.5f, 6.0f, PK_LOG, U_OCT), 0, 0);
     var(b, FT_SCREAM, pF("RATIO", r->ratio, 0.15f, 0.95f, PK_LIN, U_NONE), pF("LEVEL 2", r->lev2, 0.0f, 1.0f, PK_LIN, U_PCT),
-        pF("RING", r->ring, 0.0f, 1.0f, PK_LIN, U_PCT), drive);
-    var(b, FT_COMB, pE("MODE", r->cmode, N_CMODE, 4, 0), pF("DAMP", r->damp, 300.0f, 20000.0f, PK_LOG, U_HZ), drive, decay);
+        pF("RING", r->ring, 0.0f, 1.0f, PK_LIN, U_PCT), 0);
+    var(b, FT_COMB, pE("MODE", r->cmode, N_CMODE, 4, 0), pF("DAMP", r->damp, 300.0f, 20000.0f, PK_LOG, U_HZ), 0, 0);
 }
 
+/* the section's first page: the two filters' types and the drive's on the row, and below it their routing, drawn: the
+ * drive's place (before both filters, between them in series, after both), series or parallel, and which filter comes
+ * first. The lower row's three controls have no knobs on screen: the drawing is what they show. */
+static int dpos_get(int *pos, int route) { return *pos == DP_PRE || (*pos == DP_MID && route == RT_PARALLEL) ? 0 : *pos == DP_MID ? 1 : 2; }
+static int dpos_geti(const par_t *p) { return dpos_get(p->i, *(int *)p->ctx); }
+static void dpos_seti(const par_t *p, int k)
+{
+    int par = *(int *)p->ctx == RT_PARALLEL, now = dpos_get(p->i, *(int *)p->ctx);
+    if (par && k == 1) k = now == 0 ? 2 : 0;          /* in parallel: before or after both */
+    *p->i = k == 0 ? DP_PRE : k == 1 ? DP_MID : DP_POST;
+}
+static void route_seti(const par_t *p, int k)
+{   /* to parallel from between the filters: the drive goes after both */
+    int *pos = p->ctx;
+    *p->i = k;
+    if (k == RT_PARALLEL && *pos == DP_MID) *pos = DP_POST;
+}
+static const char *const N_FPOS[3] = {"DRIVE PRE", "DRIVE MID", "DRIVE POST"};
+static const char *const N_FORD[2] = {"F1 > F2", "F2 > F1"};
+static void filter_home(int gran)
+{
+    par_t *t1 = pE("FILTER 1", 0, gran ? N_GFT : N_FT, gran ? 7 : FT_N, 0), *t2 = pE("FILTER 2", 0, gran ? N_GFT : N_FT, gran ? 7 : FT_N, 0);
+    par_t *pos = pE("POSITION", gran ? &P.gr.gdistpos : &P.distpos, N_FPOS, 3, 0), *rt = pE("ROUTE", gran ? &P.gr.groute : &P.route, N_SERPAR, 2, 0);
+    page_t *b;
+    t1->geti = t2->geti = ft_geti; t1->seti = t2->seti = ft_seti; t1->ctx = &FR[gran ? 2 : 0]; t2->ctx = &FR[gran ? 3 : 1];
+    pos->geti = dpos_geti; pos->seti = dpos_seti; pos->ctx = gran ? &P.gr.groute : &P.route;
+    rt->seti = route_seti; rt->ctx = gran ? &P.gr.gdistpos : &P.distpos;
+    addp(gran ? "G FILTERS" : "FILTERS", G_FILT, gran ? SY_GROUTE : SY_FROUTE, gran ? EN_GRAN : EN_SUB, t1, t2,
+         pE("DRIVE", gran ? &P.gr.gdist : &P.dist, N_DIST, 9, 0), 0);
+    b = addp(gran ? "G ROUTING" : "ROUTING", G_FILT, gran ? SY_GROUTE : SY_FROUTE, gran ? EN_GRAN : EN_SUB, pos, rt,
+             pE("ORDER", gran ? &P.gr.ginv : &P.finv, N_FORD, 2, 0), 0);
+    b->drawn = 1;
+}
+
+static par_t *fx_type_par[2];                       /* the two slots' TYPE selectors */
 static void fx_pages(int k)
 {
     fxslot_p *s = &C.fx[k];
@@ -461,6 +493,7 @@ static void fx_pages(int k)
     page_t *a, *b, *c;
     static const char *const T[2][3] = {{"FX 1", "FX 1  B", "FX 1  C"}, {"FX 2", "FX 2  B", "FX 2  C"}};
     type->geti = fxtype_geti; type->seti = fxtype_seti; type->ctx = s;
+    fx_type_par[k] = type;
     a = addp(T[k][0], G_FX, SY_FX, EN_BOTH, type, 0, 0, 0);
     b = addp(T[k][1], G_FX, SY_FX, EN_BOTH, 0, 0, 0, 0);
     c = addp(T[k][2], G_FX, SY_FX, EN_BOTH, 0, 0, 0, 0);
@@ -486,6 +519,79 @@ static void fx_pages(int k)
         pF("OUT", &s->ot.out, -12.0f, 12.0f, PK_LIN, U_DB), 0);
     var(c, FX_OTT, pF("LOW", &s->ot.glo, -12.0f, 12.0f, PK_LIN, U_DB), pF("MID", &s->ot.gmid, -12.0f, 12.0f, PK_LIN, U_DB),
         pF("HIGH", &s->ot.ghi, -12.0f, 12.0f, PK_LIN, U_DB), 0);
+}
+
+/* THE EFFECTS' FIRST PAGE: the two effects' types, EQ and CLIP on or off; below, drawn, the chain: where EQ and CLIP stand
+ * (before or after the two effects, never between them), the effects in series or in parallel, and which comes first.
+ * The chain's ORDER (one of the 24 orders of the four) is worked out from those three; an order from before with something
+ * between the two effects is read as the nearest of these. */
+enum { FXM_X = 4 };                                   /* the two effects as one block */
+static const int FXARR[6][3] = {{FXM_X, MOD_EQ, MOD_CLIP}, {FXM_X, MOD_CLIP, MOD_EQ}, {MOD_EQ, FXM_X, MOD_CLIP},
+                                {MOD_CLIP, FXM_X, MOD_EQ}, {MOD_EQ, MOD_CLIP, FXM_X}, {MOD_CLIP, MOD_EQ, FXM_X}};
+static const char *const N_FXARR[6] = {"FX E C", "FX C E", "E FX C", "C FX E", "E C FX", "C E FX"};
+static const char *const N_FXORD[2] = {"FX1 > FX2", "FX2 > FX1"};
+static void fxarr_of(int order, int *arr, int *inv)
+{
+    int o[4], i, k, n = 0, seq[3], x = 0;
+    chain_order(order, o);
+    for (i = 0; i < 4; i++) {
+        if (o[i] == MOD_FX1 || o[i] == MOD_FX2) { if (!x) { x = 1; seq[n++] = FXM_X; *inv = o[i] == MOD_FX2; } }
+        else seq[n++] = o[i];
+    }
+    *arr = 0;
+    for (k = 0; k < 6; k++) if (FXARR[k][0] == seq[0] && FXARR[k][1] == seq[1] && FXARR[k][2] == seq[2]) *arr = k;
+}
+static void fxarr_set(int arr, int inv)
+{
+    int want[4], n = 0, i, q, o[4];
+    for (i = 0; i < 3; i++) {
+        if (FXARR[arr][i] == FXM_X) { want[n++] = inv ? MOD_FX2 : MOD_FX1; want[n++] = inv ? MOD_FX1 : MOD_FX2; }
+        else want[n++] = FXARR[arr][i];
+    }
+    for (q = 0; q < 24; q++) { chain_order(q, o); if (o[0] == want[0] && o[1] == want[1] && o[2] == want[2] && o[3] == want[3]) { C.order = q; return; } }
+}
+static int fxarr_geti(const par_t *p) { int a, v = 0; fxarr_of(C.order, &a, &v); return a; }
+static void fxarr_seti(const par_t *p, int k) { int a, v = 0; fxarr_of(C.order, &a, &v); fxarr_set(k, v); }
+static int fxinv_geti(const par_t *p) { int a, v = 0; fxarr_of(C.order, &a, &v); return v; }
+static void fxinv_seti(const par_t *p, int k) { int a, v = 0; fxarr_of(C.order, &a, &v); fxarr_set(a, k); }
+static void fx_home(void)
+{
+    par_t *ar = pE("POSITION", 0, N_FXARR, 6, 0), *iv = pE("ORDER", 0, N_FXORD, 2, 0), *t1 = pE("FX 1", 0, N_FX, 6, 0), *t2 = pE("FX 2", 0, N_FX, 6, 0);
+    page_t *b;
+    *t1 = *fx_type_par[0]; t1->name = "FX 1";        /* (the slots' own selectors, under the slots' names) */
+    *t2 = *fx_type_par[1]; t2->name = "FX 2";
+    ar->geti = fxarr_geti; ar->seti = fxarr_seti;
+    iv->geti = fxinv_geti; iv->seti = fxinv_seti;
+    addp("EFFECTS", G_FX, SY_FX, EN_BOTH, t1, t2, pB("EQ", &C.eq_on), pB("CLIP", &C.clip_on));
+    b = addp("CHAIN", G_FX, SY_FX, EN_BOTH, ar, pT("ROUTE", &C.route, N_SERPAR, 2, 0), iv, 0);
+    b->drawn = 1;
+}
+
+/* a sample's waveform, the one the grains read: its peaks in columns, the reading point (POS) marked */
+static void sym_sample(int x, int y, int w, int h, int a)
+{
+    const gsample_t *sm = P.gsmp ? P.gsmp : &SMPS[0];
+    float yc = (float)y + (float)h * 0.5f - 6.0f, amp = (float)h * 0.5f - 12.0f, x0 = (float)x + 8, ww = (float)w - 16;
+    int cols = (int)ww / 2, c;
+    char b[40];
+    if (!gfx_clip_hits(x, y, w, h)) return;
+    if (!sm->n) return;
+    for (c = 0; c < cols; c++) {                      /* each column the largest of a few samples spread across it (a sketch, not every sample) */
+        int i0 = (int)((long long)sm->n * c / cols), i1 = (int)((long long)sm->n * (c + 1) / cols), step = (i1 - i0) / 24 + 1, i;
+        float pk = 0.0f;
+        for (i = i0; i < i1; i += step) { float v = sm->pcm ? (float)sm->pcm[i] * (1.0f / 32768.0f) : sm->d[i]; v = fabsf(v); if (v > pk) pk = v; }
+        if (pk > 1.0f) pk = 1.0f;
+        pk = pk * amp / 0.8f;
+        if (pk > amp) pk = amp;
+        if (pk < 0.5f) pk = 0.5f;
+        gfx_seg(x0 + 2.0f * (float)c, yc - pk, x0 + 2.0f * (float)c, yc + pk, 1.2f, GUI_SYMBOL);
+    }
+    {   /* the reading point */
+        float px = x0 + ww * (P.gr.pos < 0.0f ? 0.0f : P.gr.pos > 1.0f ? 1.0f : P.gr.pos);
+        gfx_seg(px, yc - amp - 3.0f, px, yc + amp + 3.0f, 1.5f, GUI_INK);
+    }
+    snprintf(b, sizeof b, "%s", N_SAMPLE[smp_index(sm)] ? N_SAMPLE[smp_index(sm)] : "");
+    gfx_text_c(x + w / 2, (int)(yc + amp) + 5, gui_font_label, b, GUI_INK_DIM);
 }
 
 static void build_pages(void)
@@ -530,24 +636,27 @@ static void build_pages(void)
          pF("PITCH RND", &P.gr.pitchr, 0.0f, 100.0f, PK_SQR, U_CT), pF("REVERSE", &P.gr.rev, 0.0f, 1.0f, PK_LIN, U_PCT));
     { int k; for (k = 0; k < FMX_NSMP; k++) N_SAMPLE[k] = FMX_SMP[k].name; }
     t = pE("SAMPLE", 0, N_SAMPLE, FMX_NSMP, 0); t->geti = smp_geti; t->seti = smp_seti;
+    addp("SAMPLE", G_OSC, SY_SAMPLE, EN_GRAN, t, 0, 0, 0)->drawn = 1;   /* (below GRAIN: the sample, drawn) */
     addp("GRAIN  C", G_OSC, SY_GRAIN, EN_GRAN, pF("SHAPE", &P.gr.shape, 0.0f, 1.0f, PK_LIN, U_PCT), pF("ATTACK", &P.gr.att, 0.001f, 5.0f, PK_LOG, U_S),
-         pF("RELEASE", &P.gr.rel, 0.01f, 10.0f, PK_LOG, U_S), t);
+         pF("RELEASE", &P.gr.rel, 0.01f, 10.0f, PK_LOG, U_S), 0);
     addp("GRAIN  D", G_OSC, SY_GRAIN, EN_GRAN, pF("GAIN", &P.gr.gain, 0.0f, 2.0f, PK_LIN, U_PCT), 0, 0, 0);
 
     /* ---- filters and drive */
+    filter_home(0);
     filter_pages(0, "FILTER 1", "FILTER 1  B", EN_SUB, v_f1);
     filter_pages(1, "FILTER 2", "FILTER 2  B", EN_SUB, v_f2);
-    addp("ROUTING", G_FILT, SY_FROUTE, EN_SUB, pT("ROUTE", &P.route, N_SERPAR, 2, 0), pF("OSC1>F2", &P.bal1, 0.0f, 1.0f, PK_LIN, U_PCT),
-         pF("OSC2>F2", &P.bal2, 0.0f, 1.0f, PK_LIN, U_PCT), pF("NOISE>F2", &P.baln, 0.0f, 1.0f, PK_LIN, U_PCT));
     addp("DRIVE", G_FILT, SY_FROUTE, EN_SUB, pE("TYPE", &P.dist, N_DIST, 9, 0), pF("DRIVE", &P.drive, 1.0f, 30.0f, PK_LOG, U_X),
-         pF("MIX", &P.mix, 0.0f, 1.0f, PK_LIN, U_PCT), pT("POS", &P.distpos, N_DPOS, 3, M_DPOS));
-    addp("DRIVE  B", G_FILT, SY_FROUTE, EN_SUB, pF("CHAR", &P.dchar, 0.0f, 1.0f, PK_LIN, U_PCT), pB("2X OS", &P.oversample), 0, 0);
+         pF("MIX", &P.mix, 0.0f, 1.0f, PK_LIN, U_PCT), pF("CHAR", &P.dchar, 0.0f, 1.0f, PK_LIN, U_PCT));
+    addp("DRIVE  B", G_FILT, SY_FROUTE, EN_SUB, pB("2X OS", &P.oversample), 0, 0, 0);
+    addp("TO F2", G_FILT, SY_FROUTE, EN_SUB, pF("OSC1>F2", &P.bal1, 0.0f, 1.0f, PK_LIN, U_PCT), pF("OSC2>F2", &P.bal2, 0.0f, 1.0f, PK_LIN, U_PCT),
+         pF("NOISE>F2", &P.baln, 0.0f, 1.0f, PK_LIN, U_PCT), 0);
+    filter_home(1);
     filter_pages(2, "G FILTER 1", "G FILTER 1  B", EN_GRAN, v_g1);
     filter_pages(3, "G FILTER 2", "G FILTER 2  B", EN_GRAN, v_g2);
-    addp("G ROUTING", G_FILT, SY_GROUTE, EN_GRAN, pT("ROUTE", &P.gr.groute, N_SERPAR, 2, 0), pF("TO F2", &P.gr.gbal, 0.0f, 1.0f, PK_LIN, U_PCT), 0, 0);
     addp("G DRIVE", G_FILT, SY_GROUTE, EN_GRAN, pE("TYPE", &P.gr.gdist, N_DIST, 9, 0), pF("DRIVE", &P.gr.gdrive, 1.0f, 30.0f, PK_LOG, U_X),
-         pF("MIX", &P.gr.gmix, 0.0f, 1.0f, PK_LIN, U_PCT), pT("POS", &P.gr.gdistpos, N_DPOS, 3, M_DPOS));
-    addp("G DRIVE  B", G_FILT, SY_GROUTE, EN_GRAN, pF("CHAR", &P.gr.gdchar, 0.0f, 1.0f, PK_LIN, U_PCT), pB("2X OS", &P.gr.goversample), 0, 0);
+         pF("MIX", &P.gr.gmix, 0.0f, 1.0f, PK_LIN, U_PCT), pF("CHAR", &P.gr.gdchar, 0.0f, 1.0f, PK_LIN, U_PCT));
+    addp("G DRIVE  B", G_FILT, SY_GROUTE, EN_GRAN, pB("2X OS", &P.gr.goversample), 0, 0, 0);
+    addp("G TO F2", G_FILT, SY_GROUTE, EN_GRAN, pF("TO F2", &P.gr.gbal, 0.0f, 1.0f, PK_LIN, U_PCT), 0, 0, 0);
 
     /* ---- envelopes */
     addp("ENV 1  AMP", G_ENV, SY_ENV, EN_BOTH, pF("ATTACK", &P.a, 0.001f, 10.0f, PK_LOG, U_S), pF("DECAY", &P.d, 0.001f, 10.0f, PK_LOG, U_S),
@@ -598,15 +707,7 @@ static void build_pages(void)
     /* ---- effects */
     fx_pages(0);
     fx_pages(1);
-    for (k = 0; k < 24; k++) {
-        static const char ab[4] = {'1', '2', 'E', 'C'};
-        int o[4], j;
-        chain_order(k, o);
-        for (j = 0; j < 4; j++) { order_names[k][2 * j] = ab[o[j]]; order_names[k][2 * j + 1] = j < 3 ? ' ' : 0; }
-        order_np[k] = order_names[k];
-    }
-    t = pE("ORDER", 0, order_np, 24, 0); t->geti = order_geti; t->seti = order_seti;
-    addp("FX CHAIN", G_FX, SY_FX, EN_BOTH, pT("ROUTE", &C.route, N_SERPAR, 2, 0), t, pB("EQ", &C.eq_on), pB("CLIP", &C.clip_on));
+    fx_home();
     addp("EQ", G_FX, SY_FX, EN_BOTH, pF("LOW", &C.eq.lg, -18.0f, 18.0f, PK_LIN, U_DB), pF("MID", &C.eq.mg, -18.0f, 18.0f, PK_LIN, U_DB),
          pF("MID FREQ", &C.eq.mf, 100.0f, 10000.0f, PK_LOG, U_HZ), pF("HIGH", &C.eq.hg, -18.0f, 18.0f, PK_LIN, U_DB));
     addp("EQ  B", G_FX, SY_FX, EN_BOTH, pF("LOW FREQ", &C.eq.lf, 30.0f, 500.0f, PK_LOG, U_HZ), pF("MID Q", &C.eq.mq, 0.3f, 8.0f, PK_LOG, U_NONE),
@@ -629,7 +730,7 @@ static void build_pages(void)
 /* ================================================================== presets */
 typedef struct { const char *name; void (*make)(void); } preset_t;
 static void pr_base(void) { patch_default(&P); chain_default(&C); C.master = -12.0f; P.gsmp = &smp_voice; P.gr = (gran_p){0}; P.gr.gain = 1.0f; P.gr.size = 200.0f; P.gr.overlap = 4.0f; P.gr.scan = 1.0f; P.gr.att = 0.01f; P.gr.rel = 0.5f; gfilt_default(&P.gr.gf1); gfilt_default(&P.gr.gf2); g_bpm = 120.0f; }
-static void pr_init(void) { pr_base(); }
+static void pr_init(void) { pr_base(); P.fenvmod = 0.0f; }   /* (the filter envelope, its decay and drive have no control any more: a new sound starts without them) */
 static void pr_acid(void)
 {
     pr_base(); P.mono = 1; P.wf1 = W_SAW; P.ftype = F_303; P.fcut = 220.0f; P.fres = 0.9f; P.fenvmod = 0.6f; P.fdecay = 0.35f; P.fdrive = 1.5f; P.accamt = 0.8f;
@@ -747,11 +848,18 @@ static int row_has(int i)                          /* a row is offered when it h
     for (k = 0; k < 4; k++) if ((v >= 0 && v < NVAR && g->c[v][k]) || g->lo[k]) return 1;
     return 0;
 }
-static int has_row2(int i) { return i + 1 < npages && pages[i + 1].row2 && page_eng(i + 1) && row_has(i + 1); }
-static int page_on(int i) { return page_eng(i) && !pages[i].row2 && (row_has(i) || has_row2(i)); }   /* (a second row is reached from its page, with ALGO) */
+static int below_idx(int i) { return i >= 0 && i + 1 < npages && pages[i + 1].below && page_eng(i + 1) && row_has(i + 1) ? i + 1 : -1; }   /* the row in i's lower half */
+static int row2_idx(int i)                          /* the second row of page i (past its lower row), or -1 */
+{
+    int j = i + 1;
+    if (j < npages && pages[j].below) j++;
+    return j < npages && pages[j].row2 && page_eng(j) && row_has(j) ? j : -1;
+}
+static int has_row2(int i) { return row2_idx(i) >= 0; }
+static int page_on(int i) { return page_eng(i) && !pages[i].row2 && !pages[i].below && (row_has(i) || has_row2(i)); }   /* (second and lower rows are reached from their page, with SELECT) */
 static int ui_row;                                  /* 0 the page's first row, 1 its second; back to 0 at every page change */
-static int ui_sub;                                  /* on a row with lower controls: 1 when the knobs are on those */
-static int cur_idx(void) { return ui_page + ((ui_row || !row_has(ui_page)) && has_row2(ui_page)); }
+static int ui_sub;                                  /* 1: the knobs are on the lower half (a lower row, or lower controls) */
+static int cur_idx(void) { return (ui_row || !row_has(ui_page)) && has_row2(ui_page) ? row2_idx(ui_page) : ui_page; }
 static int page_index(int i) { int k, n = 0; for (k = 0; k < i; k++) n += page_on(k); return n; }
 static int pages_on(void) { int k, n = 0; for (k = 0; k < npages; k++) n += page_on(k); return n; }
 static int group_pos(int i, int *of) { int k, n = 0, at = 0; for (k = 0; k < npages; k++) if (page_on(k) && pages[k].group == pages[i].group) { if (k == i) at = n; n++; } *of = n; return at; }
@@ -763,10 +871,13 @@ static void preset_load(int k);
 static int ccmap_arg(void);
 static int nmap, map_sel;                           /* the CC map (see CC MAP) */
 static par_t *cell_of(const page_t *g, int i) { int v = g->variant ? g->variant() : 0; return i >= 4 ? g->lo[i - 4] : v >= 0 && v < NVAR ? g->c[v][i] : 0; }
-static par_t *cell(int i) { return cell_of(cur(), i); }   /* 0..3 the row, 4..7 the lower controls */
+static const page_t *lower(void) { int b = ui_saving ? -1 : below_idx(cur_idx()); return b >= 0 ? &pages[b] : 0; }   /* the row in the lower half, if there is one */
+static int has_lower(void) { return !ui_saving && (lower() || cur()->lo[0]); }
+static par_t *cell(int i) { const page_t *b = i >= 4 ? lower() : 0; return b ? cell_of(b, i - 4) : cell_of(cur(), i); }   /* 0..3 the row, 4..7 the lower half's */
 static par_t *page_par(int pg, int var, int c) { return pg < 0 || pg >= npages || var < 0 || var >= NVAR || c < 0 || c >= 8 ? 0 : c >= 4 ? pages[pg].lo[c - 4] : pages[pg].c[var][c]; }
 
 /* header: the sound's name, the page, the octave */
+#define HDR_DIRTY 34                                 /* the header's redraw: down to the section's title, which rises into it */
 typedef struct { gui_widget_t w; } hdr_t;
 static hdr_t hdr;
 static int ui_edited;
@@ -807,45 +918,48 @@ static void box(float cx, float cy, const char *t, int dim, int w)
 }
 static void wire(float x0, float y0, float x1, float y1) { gfx_seg(x0, y0, x1, y1, 1.4f, GUI_SYMBOL); }
 static void arrow(float x, float y) { wire(x - 4, y - 3, x, y); wire(x - 4, y + 3, x, y); }
-/* the filters' routing: F1 and F2 in series or in parallel, the drive where it sits (a = par | f2off << 1 | pos << 2, pos 0 pre, 1 mid, 2 post) */
+/* the filters' routing: the two filters in series or in parallel, in their order (F1 first, or F2 first when inverted), and
+ * the drive where it sits: before both, between them (series only) or after both
+ * (a = par | f2off << 1 | pos << 2 | f1off << 4 | doff << 5 | inv << 6, pos 0 pre, 1 mid, 2 post) */
 static void sym_routing(int x, int y, int w, int h, int a)
 {
     float yc = (float)y + (float)h * 0.5f, xl = (float)x + 8, xr = (float)(x + w) - 8;
-    int par = a & 1, f2off = (a & 2) != 0, dp = (a >> 2) & 3, f1off = (a & 16) != 0, doff = (a & 32) != 0;
+    int par = a & 1, f2off = (a & 2) != 0, dp = (a >> 2) & 3, f1off = (a & 16) != 0, doff = (a & 32) != 0, inv = (a & 64) != 0;
+    const char *fa = inv ? "F2" : "F1", *fb = inv ? "F1" : "F2";
+    int da = inv ? f2off : f1off, db = inv ? f1off : f2off;
     if (!gfx_clip_hits(x, y, w, h)) return;
     gfx_text((int)xl - 4, (int)yc - 16, gui_font_label, "IN", GUI_INK_DIM);
     gfx_text((int)xr - 16, (int)yc - 16, gui_font_label, "OUT", GUI_INK_DIM);
     if (!par) {
-        float xs[4], step; const char *nm[4]; int n = 0, i;
-        if (dp == 0) nm[n++] = "DRV";
-        nm[n++] = "F1";
-        if (dp == 1) nm[n++] = "DRV";
-        nm[n++] = "F2";
-        if (dp == 2) nm[n++] = "DRV";
+        float xs[4], step; const char *nm[4]; int dim[4], n = 0, i;
+        if (dp == 0) { nm[n] = "DRV"; dim[n++] = doff; }
+        nm[n] = fa; dim[n++] = da;
+        if (dp == 1) { nm[n] = "DRV"; dim[n++] = doff; }
+        nm[n] = fb; dim[n++] = db;
+        if (dp == 2) { nm[n] = "DRV"; dim[n++] = doff; }
         step = (xr - xl) / (float)(n + 1);
         for (i = 0; i < n; i++) xs[i] = xl + step * (float)(i + 1);
         wire(xl, yc, xs[0] - 12, yc); arrow(xs[0] - 12, yc);
         for (i = 0; i < n; i++) {
-            int dim = nm[i][0] == 'D' ? doff : nm[i][1] == '2' ? f2off : f1off;
-            box(xs[i], yc, nm[i], dim, 24);
+            box(xs[i], yc, nm[i], dim[i], 24);
             if (i + 1 < n) { wire(xs[i] + 12, yc, xs[i + 1] - 12, yc); arrow(xs[i + 1] - 12, yc); }
         }
         wire(xs[n - 1] + 12, yc, xr, yc);
     } else {
-        float xa = xl + (dp == 0 ? 52 : 20), xb = xr - (dp == 2 ? 52 : 20), xm = (xa + xb) * 0.5f, dy = 15;
+        float xa = xl + (dp == 0 ? 52 : 20), xb = xr - (dp != 0 ? 52 : 20), xm = (xa + xb) * 0.5f, dy = 15;
         if (dp == 0) { box(xl + 26, yc, "DRV", doff, 24); wire(xl, yc, xl + 14, yc); wire(xl + 38, yc, xa, yc); } else wire(xl, yc, xa, yc);
-        if (dp == 2) { box(xr - 26, yc, "DRV", doff, 24); wire(xb, yc, xr - 38, yc); wire(xr - 14, yc, xr, yc); } else wire(xb, yc, xr, yc);
+        if (dp != 0) { box(xr - 26, yc, "DRV", doff, 24); wire(xb, yc, xr - 38, yc); wire(xr - 14, yc, xr, yc); } else wire(xb, yc, xr, yc);
         wire(xa, yc - dy, xa, yc + dy); wire(xb, yc - dy, xb, yc + dy);
-        wire(xa, yc - dy, xm - 12, yc - dy); arrow(xm - 12, yc - dy); box(xm, yc - dy, "F1", f1off, 24); wire(xm + 12, yc - dy, xb, yc - dy);
-        if (dp == 1) { box(xm - 14, yc + dy, "DRV", doff, 24); box(xm + 14, yc + dy, "F2", f2off, 24); wire(xa, yc + dy, xm - 26, yc + dy); wire(xm + 26, yc + dy, xb, yc + dy); }
-        else { wire(xa, yc + dy, xm - 12, yc + dy); arrow(xm - 12, yc + dy); box(xm, yc + dy, "F2", f2off, 24); wire(xm + 12, yc + dy, xb, yc + dy); }
+        wire(xa, yc - dy, xm - 12, yc - dy); arrow(xm - 12, yc - dy); box(xm, yc - dy, fa, da, 24); wire(xm + 12, yc - dy, xb, yc - dy);
+        wire(xa, yc + dy, xm - 12, yc + dy); arrow(xm - 12, yc + dy); box(xm, yc + dy, fb, db, 24); wire(xm + 12, yc + dy, xb, yc + dy);
     }
 }
 static int route_code(int gran)
 {
-    int dp = gran ? P.gr.gdistpos : P.distpos, pos = dp == DP_PRE ? 0 : dp == DP_MID ? 1 : 2;
-    int par = gran ? P.gr.groute : P.route, f1 = gran ? P.gr.gf1.type : P.ftype, f2 = gran ? P.gr.gf2.type : P.f2.type, d = gran ? P.gr.gdist : P.dist;
-    return (par == RT_PARALLEL) | (f2 == F_OFF) << 1 | pos << 2 | (f1 == F_OFF) << 4 | (d == D_OFF) << 5;
+    int dp = gran ? P.gr.gdistpos : P.distpos, par = (gran ? P.gr.groute : P.route) == RT_PARALLEL;
+    int pos = dp == DP_PRE ? 0 : dp == DP_MID ? (par ? 0 : 1) : 2;   /* (in parallel there is no between: MID plays as PRE) */
+    int f1 = gran ? P.gr.gf1.type : P.ftype, f2 = gran ? P.gr.gf2.type : P.f2.type, d = gran ? P.gr.gdist : P.dist, inv = gran ? P.gr.ginv : P.finv;
+    return par | (f2 == F_OFF) << 1 | pos << 2 | (f1 == F_OFF) << 4 | (d == D_OFF) << 5 | (inv != 0) << 6;
 }
 /* the effects chain: the four modules in their order; in PARALLEL the two FX stacked where the first one stands */
 static void sym_fx(int x, int y, int w, int h, int a)
@@ -866,6 +980,7 @@ static void sym_fx(int x, int y, int w, int h, int a)
         if (par && (m == MOD_FX1 || m == MOD_FX2)) {
             if (done) continue;
             done = 1;
+            if (m == MOD_FX2) { int t = t0; t0 = t1; t1 = t; }   /* (the first in the order on top) */
             box(xs, yc - 11, fxn[t0], t0 == FX_OFF, (int)bw); box(xs, yc + 11, fxn[t1], t1 == FX_OFF, (int)bw);
             wire(xs - bw / 2 - 3, yc - 11, xs - bw / 2 - 3, yc + 11); wire(xs + bw / 2 + 3, yc - 11, xs + bw / 2 + 3, yc + 11);
         } else if (m == MOD_FX1 || m == MOD_FX2) {
@@ -877,7 +992,7 @@ static void sym_fx(int x, int y, int w, int h, int a)
         xs += step;
     }
 }
-static int fx_code(void) { return C.route == FXR_PARALLEL | (C.order & 31) << 1 | (C.fx[0].type & 7) << 6 | (C.fx[1].type & 7) << 9 | (C.eq_on != 0) << 12 | (C.clip_on != 0) << 13; }
+static int fx_code(void) { return (C.route == FXR_PARALLEL) | (C.order & 31) << 1 | (C.fx[0].type & 7) << 6 | (C.fx[1].type & 7) << 9 | (C.eq_on != 0) << 12 | (C.clip_on != 0) << 13; }
 /* an LFO's shape, one cycle, as it will play (S&H and RANDOM drawn as a sample of what they do) */
 static void sym_lfo(int x, int y, int w, int h, int k)
 {
@@ -976,16 +1091,16 @@ static void sym_mtx(int x, int y, int w, int h, int a)
         if (j == ui_mslot) gfx_seg((float)x + 12, (float)ly + 6, (float)x + 17, (float)ly + 6, 3.0f, GUI_INK);
     }
 }
-static int sym_arg(void)
+static int sym_arg_of(const page_t *g)
 {
-    switch (cur()->sym) {
+    switch (g->sym) {
     case SY_WAVE1: return P.wf1;
     case SY_WAVE2: return P.wf2;
     case SY_FROUTE: return route_code(0);
     case SY_GROUTE: return route_code(1);
     case SY_FX: return fx_code();
     case SY_LFO1: case SY_LFO2: {   /* every setting that changes the drawing */
-        const lfo_p *l = &P.lfo[cur()->sym == SY_LFO2]; int k, s = l->wave * 31 + l->bipolar * 7 + (int)(l->slope * 50.0f) + cur()->edit * 1009 + ui_lpt[cur()->sym == SY_LFO2] * 7919;
+        const lfo_p *l = &P.lfo[g->sym == SY_LFO2]; int k, s = l->wave * 31 + l->bipolar * 7 + (int)(l->slope * 50.0f) + g->edit * 1009 + ui_lpt[g->sym == SY_LFO2] * 7919;
         for (k = 0; k < l->np; k++) s = s * 131 + (int)(l->pt[k].x * 997.0f) + (int)(l->pt[k].y * 991.0f) + (int)(l->pt[k].c * 499.0f) + l->pt[k].smooth * 3;
         return s & 0x7fffffff;
     }
@@ -995,21 +1110,25 @@ static int sym_arg(void)
     case SY_CCMAP: return ccmap_arg();
     case SY_MACRO: { int k, j, h = 0; for (k = 0; k < 4; k++) { h = h * 131 + (int)(P.macro[k] * 100.0f); for (j = 0; j < 4; j++) h = h * 7 + P.mx[MS_M1 + k][j].dest; } return h & 0x7fffffff; }
     case SY_GRAIN: return ((int)P.gr.size * 37 + (int)(P.gr.overlap * 100.0f)) & 0x7fffffff;
+    case SY_SAMPLE: return smp_index(P.gsmp) * 7919 + (int)(P.gr.pos * 1000.0f) * 3 + (int)(P.gr.scan * 100.0f);
     default: return 0;
     }
 }
+static int sym_arg(void) { return sym_arg_of(cur()); }
 static void sym_save(int x, int y, int w, int h, int a);
 static void sym_midi(int x, int y, int w, int h, int a);
 static void sym_ccmap(int x, int y, int w, int h, int a);
 static void sym_macro(int x, int y, int w, int h, int a);
 static int ccmap_arg(void);
 static int save_arg(void);
-static void (*const SYM_FN[])(int, int, int, int, int) = {sym_text, sym_wave, sym_wave, sym_routing, sym_routing, sym_fx, sym_lfo1, sym_lfo2, sym_env, sym_mtx, sym_mod, sym_grain, sym_text, sym_save, sym_midi, sym_ccmap, sym_macro};
+static void sym_sample(int x, int y, int w, int h, int a);
+static void (*const SYM_FN[])(int, int, int, int, int) = {sym_text, sym_wave, sym_wave, sym_routing, sym_routing, sym_fx, sym_lfo1, sym_lfo2, sym_env, sym_mtx, sym_mod, sym_grain, sym_text, sym_save, sym_midi, sym_ccmap, sym_macro, sym_sample};
 
 /* ---- the widgets of the page on screen */
 typedef union { gui_knob_t k; gui_button_t b; gui_toggle_t t; } cellw_t;
 static cellw_t cw[8];
 static par_t *cw_par[8];                             /* 0..3 the row, 4..7 the lower controls (where there are) */
+static uint8_t cw_hide[8];                           /* a control with no widget (a drawn row's): the drawing shows it */
 static gui_section_t w_sec2;
 static gui_section_t w_sec;
 static gui_symbol_t w_sym;
@@ -1026,7 +1145,7 @@ static void cell_sync(int i, int touched)
 {
     par_t *p = cw_par[i];
     char b[16];
-    if (!p) return;
+    if (!p || cw_hide[i]) return;
     if (p->kind == PK_BOOL) gui_button_set(&cw[i].b, par_bool(p));
     else if (p->kind == PK_TOG) gui_toggle_set(&cw[i].t, par_pos(p));
     else {
@@ -1047,7 +1166,7 @@ static void hdr_info(void)
     if (ui_msg[0] && (int32_t)(ui_msg_until - plat_ms()) > 0) snprintf(ui_hdr_info, sizeof ui_hdr_info, "%s", ui_msg);
     else if (ui_preset < NPRESETS) snprintf(ui_hdr_info, sizeof ui_hdr_info, "PRG %d%s", ui_preset, o);
     else snprintf(ui_hdr_info, sizeof ui_hdr_info, "U%02d PRG %d%s", ui_preset - NPRESETS + 1, ui_preset, o);
-    gui_dirty(0, 0, GUI_W, 26);
+    gui_dirty(0, 0, GUI_W, HDR_DIRTY);
 }
 static int shown_var;                               /* the variant of the page as drawn */
 static char sec_title[32], sec_title2[32];
@@ -1066,8 +1185,8 @@ static void page_show(void)
     wl[nwl++] = &hdr.w;
     gui_led_init(&w_midi, 225, 40, 0, &L_AMBER);
     {   /* the section's title: the row (1/2, 2/2), and which half the knobs are on when there are lower controls */
-        const char *mark = g->lo[0] && !ui_sub ? "> " : "";
-        if (!ui_saving && has_row2(ui_page) && row_has(ui_page)) snprintf(sec_title, sizeof sec_title, "%s%s   %d/2", mark, g->title, cur_idx() - ui_page + 1);
+        const char *mark = has_lower() && !ui_sub ? "> " : "";
+        if (!ui_saving && has_row2(ui_page) && row_has(ui_page)) snprintf(sec_title, sizeof sec_title, "%s%s   %d/2", mark, g->title, cur_idx() != ui_page ? 2 : 1);
         else snprintf(sec_title, sizeof sec_title, "%s%s", mark, g->title);
         gui_section_init(&w_sec, 4, 28, 232, 92, sec_title);
     }
@@ -1076,7 +1195,8 @@ static void page_show(void)
         par_t *p = ui_saving && i >= 4 ? 0 : cell(i);
         int y = i < 4 ? ROW_Y : ROW_Y + 104;
         cw_par[i] = p;
-        if (!p) continue;
+        cw_hide[i] = i >= 4 && lower() && lower()->drawn;   /* a drawn row: no knobs, the drawing shows it */
+        if (!p || cw_hide[i]) continue;
         if (p->kind == PK_BOOL) { gui_button_init(&cw[i].b, CELL(i & 3), y, p->name, &L_AMBER); cw[i].b.label_dy = 29; }
         else if (p->kind == PK_TOG) {
             gui_toggle_init(&cw[i].t, CELL(i & 3), y - 2, 0, p->n, p->names[0], p->names[1], p->n > 2 ? p->names[2] : 0, p->name);
@@ -1085,10 +1205,12 @@ static void page_show(void)
         cell_sync(i, 0);
         wl[nwl++] = &cw[i].k.w;
     }
-    if (g->lo[0] && !ui_saving) {
-        snprintf(sec_title2, sizeof sec_title2, "%s%s", ui_sub ? "> " : "", g->lo_title ? g->lo_title : "");
+    if (has_lower()) {
+        const page_t *b = lower();
+        snprintf(sec_title2, sizeof sec_title2, "%s%s", ui_sub ? "> " : "", b ? b->title : g->lo_title ? g->lo_title : "");
         gui_section_init(&w_sec2, 4, 132, 232, 92, sec_title2);
         wl[nwl++] = &w_sec2.w;
+        if (b && b->drawn) { gui_symbol_init(&w_sym, 12, 142, 216, 78, SYM_FN[b->sym], sym_arg_of(b)); wl[nwl++] = &w_sym.w; }
     } else {
         gui_symbol_init(&w_sym, 14, 128, 212, 100, SYM_FN[g->sym], sym_arg());
         wl[nwl++] = &w_sym.w;
@@ -1222,7 +1344,7 @@ static void sym_midi(int x, int y, int w, int h, int a)
     gfx_text_c(x + w / 2, y + 34, gui_font_value, b, GUI_SYMBOL);
     snprintf(b, sizeof b, "%d - %d   U01 - U%02d", NPRESETS, NTOTAL - 1, NUSER);
     gfx_text_c(x + w / 2, y + 54, gui_font_value, b, GUI_SYMBOL);
-    snprintf(b, sizeof b, "CC MAP: %d CONTROLS   (ALGO: ROW 2)", nmap);
+    snprintf(b, sizeof b, "CC MAP: %d CONTROLS   (SELECT: ROW 2)", nmap);
     gfx_text_c(x + w / 2, y + 80, gui_font_label, b, GUI_INK_DIM);
 }
 
@@ -1276,7 +1398,7 @@ static int map_set(int cc, int pg, int var, int cell)
 static void map_default(void)
 {
     static const struct { int cc; const char *page; int var, cell; } D[] = {
-        {74, "FILTER 1", FT_LP, 1}, {71, "FILTER 1", FT_LP, 2}, {16, "FILTER 1", FT_LP, 3},
+        {74, "FILTER 1", FT_LP, 1}, {71, "FILTER 1", FT_LP, 2},
         {73, "ENV 1  AMP", 0, 0}, {75, "ENV 1  AMP", 0, 1}, {70, "ENV 1  AMP", 0, 2}, {72, "ENV 1  AMP", 0, 3},
         {17, "DRIVE", 0, 1}, {18, "AGE  MASTER", 0, 0}, {19, "LFO 1", 0, 1}, {20, "2 > 1  MOD", 0, 1},
         {21, "VOICE", 0, 2}, {7, "AGE  MASTER", 0, 3}};
@@ -1360,7 +1482,9 @@ static void learn_arm(int cell)
     par_t *p = cell >= 0 && cell < 8 ? cw_par[cell] : 0;
     rec_turned = 1;
     if (!p || ui_saving || p->uionly) { snprintf(ui_msg, sizeof ui_msg, "NO CC HERE"); ui_msg_until = plat_ms() + 1500u; learn_on = 0; return; }
-    learn_on = 1; learn_pg = cur_idx(); learn_var = pages[learn_pg].variant ? pages[learn_pg].variant() : 0; learn_cell = cell;
+    learn_on = 1; learn_pg = cur_idx(); learn_cell = cell;
+    if (cell >= 4 && lower()) { learn_pg = below_idx(learn_pg); learn_cell = cell - 4; }   /* (a lower row is a page of its own) */
+    learn_var = pages[learn_pg].variant ? pages[learn_pg].variant() : 0;
     learn_until = plat_ms() + 10000u;
     snprintf(ui_msg, sizeof ui_msg, "LEARN %s", p->name);
     ui_msg_until = learn_until;
@@ -1419,7 +1543,9 @@ static void build_ccmap_page(void)
 
 /* ================================================================== pages in two rows
  * The pages are made section by section above; here they are put in order and paired: a "+" title is the second
- * row of the page before it. Titles not listed keep their place at the end. */
+ * row of the page before it, a "_" title the row in the lower half of the page (or row) before it, in place of its
+ * drawing. Titles not listed keep their place at the end. SELECT goes through a page's rows: the first, its lower
+ * row, the second, the second's lower row. */
 static void sym_macro(int x, int y, int w, int h, int a)
 {   /* the four macros as tall lit buttons: the lamp rises from the bottom to the macro's value; under each, where it goes */
     int k, j;
@@ -1450,31 +1576,31 @@ static void pages_arrange(void)
     static const char *const RENAME[][2] = {{"FX 1  C", "FX 1  MORE"}, {"FX 2  C", "FX 2  MORE"}};
     static const char *const ORDER[] = {
         "OSC 1", "+OSC 1  B", "OSC 2", "+OSC 2  B", "2 > 1  MOD", "+FM  XMOD", "NOISE  OS",
-        "GRAIN", "+GRAIN  B", "GRAIN  C", "+GRAIN  D",
-        "FILTER 1", "+FILTER 1  B", "FILTER 2", "+FILTER 2  B", "ROUTING", "DRIVE", "+DRIVE  B",
-        "G FILTER 1", "+G FILTER 1  B", "G FILTER 2", "+G FILTER 2  B", "G ROUTING", "G DRIVE", "+G DRIVE  B",
+        "GRAIN", "_SAMPLE", "+GRAIN  B", "GRAIN  C", "+GRAIN  D",
+        "FILTERS", "_ROUTING", "FILTER 1", "_FILTER 1  B", "FILTER 2", "_FILTER 2  B", "DRIVE", "_DRIVE  B", "TO F2",
+        "G FILTERS", "_G ROUTING", "G FILTER 1", "_G FILTER 1  B", "G FILTER 2", "_G FILTER 2  B", "G DRIVE", "_G DRIVE  B", "G TO F2",
         "ENV 1  AMP", "+ENV 1  CURVES", "ENV 2", "+ENV 2  CURVES",
         "LFO 1", "+LFO 1  B", "LFO 1  SHAPE", "+LFO 1  POINTS", "LFO 2", "+LFO 2  B", "LFO 2  SHAPE", "+LFO 2  POINTS",
         "MATRIX",
-        "FX 1", "+FX 1  B", "FX 2", "+FX 2  B", "FX 1  MORE", "+FX 2  MORE", "FX CHAIN", "+CLIPPER", "EQ", "+EQ  B",
+        "EFFECTS", "_CHAIN", "FX 1", "_FX 1  B", "+FX 1  MORE", "FX 2", "_FX 2  B", "+FX 2  MORE", "EQ", "_EQ  B", "CLIPPER",
         "MACRO", "+AGE  MASTER", "VOICE", "+PLAY  CTRL", "MIDI", "+CC MAP"};
     int i, k, n = 0;
     for (i = 0; i < npages; i++)
         for (k = 0; k < (int)(sizeof RENAME / sizeof RENAME[0]); k++) if (!strcmp(pages[i].title, RENAME[k][0])) pages[i].title = RENAME[k][1];
-    for (i = 0; i < npages; i++) pages[i].row2 = 0;
+    for (i = 0; i < npages; i++) pages[i].row2 = pages[i].below = 0;
     for (k = 0; k < (int)(sizeof ORDER / sizeof ORDER[0]); k++) {   /* in place: each listed page moved up to the next place */
-        const char *t = ORDER[k] + (ORDER[k][0] == '+');
+        const char *t = ORDER[k] + (ORDER[k][0] == '+' || ORDER[k][0] == '_');
         for (i = n; i < npages; i++)
             if (!strcmp(pages[i].title, t)) {
                 page_t g = pages[i];
                 memmove(&pages[n + 1], &pages[n], sizeof(page_t) * (size_t)(i - n));
-                pages[n] = g; pages[n].row2 = ORDER[k][0] == '+'; n++;
+                pages[n] = g; pages[n].row2 = ORDER[k][0] == '+'; pages[n].below = ORDER[k][0] == '_'; n++;
                 break;
             }
     }
     {   /* rows that belong to a module that can be off */
         static const struct { const char *t; int (*f)(void); } A[] = {
-            {"EQ", act_eq}, {"EQ  B", act_eq}, {"CLIPPER", act_clip}, {"ROUTING", act_f2}, {"G ROUTING", act_gf2},
+            {"EQ", act_eq}, {"EQ  B", act_eq}, {"CLIPPER", act_clip}, {"TO F2", act_f2}, {"G TO F2", act_gf2},
             {"DRIVE  B", act_drive}, {"G DRIVE  B", act_gdrive}};
         for (i = 0; i < npages; i++)
             for (k = 0; k < (int)(sizeof A / sizeof A[0]); k++) if (!strcmp(pages[i].title, A[k].t)) pages[i].active = A[k].f;
@@ -1567,14 +1693,13 @@ static void ui_buttons(void)
 static void ui_encoders(void)
 {
     int i, d;
-    d = plat_enc(EN_SELECT);
-    if (d) { if (ui_saving) { ui_saving = 0; ui_dirty_page = 1; } else page_step(d > 0 ? 1 : -1); }
     d = plat_enc(EN_ALGO);
-    if (d && !ui_saving) {                               /* ALGO: the next part of the page (row 1, row 2, row 2's lower controls) */
-        int st[3], n = 0, k, at = 0, now = cur_idx() * 2 + ui_sub;
-        if (row_has(ui_page)) st[n++] = ui_page * 2;
-        if (has_row2(ui_page)) { st[n++] = (ui_page + 1) * 2; if (pages[ui_page + 1].lo[0]) st[n++] = (ui_page + 1) * 2 + 1; }
-        else if (row_has(ui_page) && pages[ui_page].lo[0]) st[n++] = ui_page * 2 + 1;
+    if (d) { if (ui_saving) { ui_saving = 0; ui_dirty_page = 1; } else page_step(d > 0 ? 1 : -1); }
+    d = plat_enc(EN_SELECT);
+    if (d && !ui_saving) {                               /* SELECT: the next part of the page (row 1, its lower row, row 2, row 2's lower row) */
+        int st[4], n = 0, k, at = 0, now = cur_idx() * 2 + ui_sub, r2 = row2_idx(ui_page);
+        if (row_has(ui_page)) { st[n++] = ui_page * 2; if (below_idx(ui_page) >= 0 || pages[ui_page].lo[0]) st[n++] = ui_page * 2 + 1; }
+        if (r2 >= 0) { st[n++] = r2 * 2; if (below_idx(r2) >= 0 || pages[r2].lo[0]) st[n++] = r2 * 2 + 1; }
         for (k = 0; k < n; k++) if (st[k] == now) at = k;
         if (n > 1) {
             at = (at + (d > 0 ? 1 : n - 1)) % n;
@@ -1586,15 +1711,25 @@ static void ui_encoders(void)
     for (i = 0; i < 4; i++) {
         int c = i + (ui_sub ? 4 : 0);
         d = plat_enc(EN_K1 + i);
-        if (d && (plat_buttons() & (1u << B_REC))) { if (!learn_on || learn_cell != c || learn_pg != cur_idx()) learn_arm(c); else rec_turned = 1; continue; }
+        if (d && (plat_buttons() & (1u << B_REC))) {
+            int pg = c >= 4 && lower() ? below_idx(cur_idx()) : cur_idx(), cc = c >= 4 && lower() ? c - 4 : c;
+            if (!learn_on || learn_cell != cc || learn_pg != pg) learn_arm(c); else rec_turned = 1;
+            continue;
+        }
         if (d && cw_par[c] && !ui_dirty_page) {
             par_t *p = cw_par[c];
             int was_var = cur()->variant ? cur()->variant() : 0;
+            const page_t *was_lo = lower();
             par_turn(p, d);
-            if (!p->uionly && !ui_edited) { ui_edited = 1; gui_dirty(0, 0, GUI_W, 26); }
+            if (!p->uionly && !ui_edited) { ui_edited = 1; gui_dirty(0, 0, GUI_W, HDR_DIRTY); }
             if (p->uionly == 2) prefs_due = plat_ms() + 1500u;
             if (p->getf == map_cc_getf) ui_dirty_page = 1;
-            if ((cur()->variant ? cur()->variant() : 0) != was_var || p->seti == engine_seti) ui_dirty_page = 1;   /* the page's controls follow a selector */
+            if (cw_hide[c]) {                         /* a drawn control: its value in the header for a moment */
+                char b[16];
+                par_text(p, b, sizeof b);
+                snprintf(ui_msg, sizeof ui_msg, "%s", b); ui_msg_until = plat_ms() + 1500u; hdr_info();
+            }
+            if ((cur()->variant ? cur()->variant() : 0) != was_var || p->seti == engine_seti || lower() != was_lo) ui_dirty_page = 1;   /* the page's controls follow a selector */
             else {
                 int j;
                 cell_sync(c, 1);
@@ -1615,6 +1750,37 @@ static void ui_leds(void)
     plat_leds(b, plat_keys());
 }
 
+#ifdef FMX_BENCH_SETUP
+/* bench builds (-D FMX_BENCH -D FMX_BENCH_SETUP=N): a sound to measure, set at the start (for fm1-emu, not to install) */
+static void bench_setup(int k)
+{
+    static const int dt[8] = {D_SOFT, D_HARD, D_TUBE, D_FUZZ, D_CHEB, D_FOLD, D_CRUSH, D_RECT};
+    switch (k) {
+    case 1: preset_load(0); break;                                                      /* INIT */
+    case 2: preset_load(0); P.ftype = F_SVF; P.fmode = FM_LP; P.fcut = 800.0f; break;   /* + a 24 dB low-pass */
+    case 3: preset_load(1); break;                                                      /* ACID LINE */
+    case 4: case 5: case 6: case 7: case 8: case 9: case 10: case 11:                   /* INIT, LP, one distortion after, 2X OS */
+        preset_load(0); P.ftype = F_SVF; P.fmode = FM_LP; P.fcut = 1500.0f; P.dist = dt[k - 4]; P.drive = 6.0f; P.mix = 1.0f; P.oversample = 1; P.distpos = DP_POST; break;
+    case 12: preset_load(4); break;                                                     /* UNISON LEAD */
+    case 13: preset_load(0); P.uni = 5; P.detune = 25.0f; break;                        /* INIT, unison 5 */
+    case 14: preset_load(12); break;                                                    /* GRAIN PAD */
+    case 15: preset_load(12); P.gr.overlap = 16.0f; P.gr.size = 1000.0f; break;          /* GRAIN PAD at the densest */
+    case 16: preset_load(13); break;                                                    /* GRAIN GLITCH */
+    case 17: preset_load(5); break;                                                     /* FM GROWL */
+    case 18: preset_load(7); break;                                                     /* SCREAMER */
+    case 19: preset_load(9); break;                                                     /* XMOD FUZZ */
+    case 20: preset_load(3); break;                                                     /* SYNC BASS */
+    case 21: preset_load(0); P.uni = 5; P.detune = 25.0f; P.ftype = F_SVF; P.fmode = FM_LP; P.fcut = 1500.0f; P.dist = D_TUBE; P.drive = 6.0f; P.oversample = 1; P.distpos = DP_POST; break;
+    case 22: preset_load(14); break;                                                    /* GRAIN DRONE */
+    case 23: case 24: case 25:                                                          /* the heaviest one voice: unison 5, oscillators at 8x / 4x / 2x, both filters, CHEB between them, 2X */
+        preset_load(0); P.uni = 5; P.detune = 25.0f; P.osc_os = k == 23 ? 8 : k == 24 ? 4 : 2; P.xm12 = 0.6f; P.xm21 = 0.6f; P.fm = 2.0f; P.lvl2 = 1.0f; P.noise = 0.5f;
+        P.ftype = F_SVF; P.fmode = FM_SCREAM; P.f2.type = F_SVF; P.f2.mode = FM_DNOTCH; P.route = RT_SERIAL;
+        P.dist = D_CHEB; P.drive = 20.0f; P.oversample = 1; P.distpos = DP_MID; break;
+    }
+    P.r = P.r > 0.3f ? P.r : 0.3f;
+}
+#endif
+
 /* ================================================================== the app (Ravel's entry points) */
 void ravel_start(void)
 {
@@ -1634,6 +1800,9 @@ void ravel_start(void)
     learn_on = 0; cc_touched = 0;
     map_load();
     preset_load(1);
+#ifdef FMX_BENCH_SETUP
+    bench_setup(FMX_BENCH_SETUP);
+#endif
     ui_page = 0; ui_row = 0;
     ui_dirty_page = 1;
 }
@@ -1683,8 +1852,8 @@ void ui_frame(void)
         static int sig = -1;
         int sg;
         if (!page_on(ui_page)) { int g = pages[ui_page].group, i; for (i = 0; i < npages && !page_on(i); i++) { } ui_page = page_on(group_first(g)) ? group_first(g) : i; ui_row = 0; ui_sub = 0; ui_dirty_page = 1; }
-        if (ui_sub && !cur()->lo[0]) { ui_sub = 0; ui_dirty_page = 1; }
-        sg = ui_page * 8 + row_has(ui_page) * 4 + has_row2(ui_page) * 2 + ui_row;
+        if (ui_sub && !has_lower()) { ui_sub = 0; ui_dirty_page = 1; }
+        sg = ui_page * 16 + row_has(ui_page) * 8 + has_row2(ui_page) * 4 + (lower() != 0) * 2 + ui_row;
         if (sg != sig) { sig = sg; ui_dirty_page = 1; }
     }
     if (ui_dirty_page) page_show();
@@ -1703,11 +1872,12 @@ void ui_frame(void)
 #else
             snprintf(ui_hdr_info, sizeof ui_hdr_info, "N%d", synth_voices_on());
 #endif
-            gui_dirty(0, 0, GUI_W, 26);
+            gui_dirty(0, 0, GUI_W, HDR_DIRTY);
         }
     }
 #endif
-    if (!(cur()->lo[0] && !ui_saving)) gui_symbol_set(&w_sym, sym_arg());
+    if (!has_lower()) gui_symbol_set(&w_sym, sym_arg());
+    else if (lower() && lower()->drawn) gui_symbol_set(&w_sym, sym_arg_of(lower()));
     if (ui_msg[0] && (int32_t)(ui_msg_until - plat_ms()) <= 0) { ui_msg[0] = 0; hdr_info(); }
     if (prefs_due && (int32_t)(prefs_due - plat_ms()) <= 0) { prefs_due = 0; prefs_save(); }
     if (map_due && (int32_t)(map_due - plat_ms()) <= 0) { map_due = 0; map_save(); }
@@ -1717,7 +1887,7 @@ void ui_frame(void)
         cc_touched = 0;
         if (v != shown_var) ui_dirty_page = 1;
         else for (i = 0; i < 8; i++) cell_sync(i, 0);
-        gui_dirty(0, 0, GUI_W, 26);
+        gui_dirty(0, 0, GUI_W, HDR_DIRTY);
     }
     gui_led_set(&w_midi, midi_led);
     midi_led = midi_led > 40 ? midi_led - 40 : 0;

@@ -15,9 +15,9 @@ for (let i = 0; i < 80; i++) {
   const t = cstr(m.web_page_title());
   if (seen.has(t)) break; seen.add(t);
   run(40); dump(`p${String(k).padStart(2, '0')}a`); k++;
-  m.rv_enc(1, 1); run(40);
+  m.rv_enc(0, 1); run(40);                    // SELECT: the page's next row
   if (cstr(m.web_page_title()) !== t) dump(`p${String(k - 1).padStart(2, '0')}b`);
-  m.rv_enc(0, 1); run(40);
+  m.rv_enc(1, 1); run(40);                    // ALGO: the next page
 }
 console.log('pages (sub):', k);
 // presets
@@ -52,7 +52,7 @@ press(B.LFO); run(40); dump('lfo1'); press(B.ARP); run(40); dump('matrix'); pres
 // interactions: filter type through its list (the page follows), the engine switch, the matrix
 m.web_preset_load(0); run(50); press(B.SCL); run(40);
 for (let i = 0; i < 7; i++) { m.rv_enc(2, 1); run(40); }
-dump('filter_scream'); m.rv_enc(1, 1); run(40); dump('filter_scream_b');   // ALGO: next section (ENV)
+dump('filter_scream'); m.rv_enc(0, 1); run(40); dump('filter_scream_b');   // SELECT: the lower row
 press(B.GLO); run(40); m.rv_enc(5, 1); run(40); dump('engine_gran');       // VOICE page, KNOB 4: ENGINE -> GRAN
 press(B.EDIT); run(40); dump('gran_first');
 m.web_preset_load(13); run(40); press(B.ARP); run(40); m.rv_enc(2, 3); run(40); dump('matrix_lfo2');

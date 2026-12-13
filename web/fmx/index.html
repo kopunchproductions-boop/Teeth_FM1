@@ -73,7 +73,7 @@
       <div class="encs" id="encs"></div>
       <div class="btns" id="btns"></div>
       <div class="help">
-        <b>Knobs and encoders:</b> drag up and down, or use the mouse wheel. <b>SELECT</b> turns the pages, <b>ALGO</b> switches between a page's two rows of controls (every page starts on row 1), <b>PRESET</b> changes the sound.
+        <b>Knobs and encoders:</b> drag up and down, or use the mouse wheel. <b>SELECT</b> goes through a page's rows of controls (the top row, the row below it, the second row; every page starts on the top row), <b>ALGO</b> turns the pages, <b>PRESET</b> changes the sound.
         A section's button pressed again goes to its next page.<br>
         <b>SAVE</b> opens the save page (slot, cursor, letter); SAVE again stores the sound, HOME leaves. Saved sounds stay in this browser; <b>Export sounds</b> makes a file of them.
         On GLOBAL → MIDI: channel, program change, and a CC that picks the sound (its value is the number in the list).
@@ -134,7 +134,7 @@ turnEnc[ENC.SELECT] = mkEnc(ENC.SELECT, "Select", $("encs"), true);
 turnEnc[ENC.ALGO] = mkEnc(ENC.ALGO, "Algo", $("encs"), false);
 turnEnc[ENC.PRESET] = mkEnc(ENC.PRESET, "Preset", $("encs"), false);
 for (let k = 0; k < 4; k++) turnEnc[ENC.K1 + k] = mkEnc(ENC.K1 + k, "Knob " + (k + 1), $("knobs4"), false);
-encFn[ENC.SELECT].textContent = "page"; encFn[ENC.ALGO].textContent = "row 1 / 2";
+encFn[ENC.SELECT].textContent = "row"; encFn[ENC.ALGO].textContent = "page";
 
 /* 27 keys, F3 .. G5 */
 const keyEls = [];
@@ -165,8 +165,8 @@ addEventListener("keydown", e => {
   const k = e.key.toLowerCase();
   if (k in KMAP) { if (!e.repeat) { latchMsK = 0; latchK |= 1 << KMAP[k]; } kb_keys |= 1 << KMAP[k]; e.preventDefault(); }
   else if (k in BMAP) { if (!e.repeat) { latchMsB = 0; latchB |= 1 << BTN.indexOf(BMAP[k]); } held_btn |= 1 << BTN.indexOf(BMAP[k]); e.preventDefault(); }
-  else if (e.key === "ArrowRight") { turnEnc[ENC.SELECT](1); e.preventDefault(); }
-  else if (e.key === "ArrowLeft") { turnEnc[ENC.SELECT](-1); e.preventDefault(); }
+  else if (e.key === "ArrowRight") { turnEnc[ENC.ALGO](1); e.preventDefault(); }
+  else if (e.key === "ArrowLeft") { turnEnc[ENC.ALGO](-1); e.preventDefault(); }
   else if (e.key === "ArrowDown") { turnEnc[ENC.PRESET](1); e.preventDefault(); }
   else if (e.key === "ArrowUp") { turnEnc[ENC.PRESET](-1); e.preventDefault(); }
 });

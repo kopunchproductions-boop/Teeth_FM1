@@ -28,6 +28,8 @@ static voice_t VS[NV];
  * the oldest voice instead of a free one; under 75 %, one more voice is allowed every quarter second. One voice is never
  * cut. */
 static int g_vlim = NV;                     /* the voices allowed now */
+static int g_settle;                        /* samples before the guard takes another step */
+static int g_backoff;                       /* the guard's overloads since the sound was loaded (8 at most): the room it waits for grows */
 static float g_load, g_lavg;                /* the last render's share of its time, and its recent average */
 static uint32_t g_calm;                     /* samples rendered under 60 % since the last cut */
 static unsigned v_age;
@@ -80,7 +82,8 @@ static void synth_hard_reset_do(void)       /* a new sound: everything starts cl
     memset(&TP, 0, sizeof TP); TP.rs = 0x1234567u;
     FMX_FAR(chaos_reset)(&g_ch, &P);
     nheld = 0; v_lastf = 0.0f;
-    g_vlim = NV; g_lavg = 0.0f; g_calm = 0;           /* a new sound starts with every voice allowed: the limit was the last sound's */
+    g_vlim = NV; g_grmax = GRN; g_lavg = 0.0f; g_calm = 0;   /* a new sound starts with every voice (and grain) allowed: the limit was the last sound's */
+    g_dos_off = 0; g_osc_cap = 8; g_uni_cap = NU; g_backoff = 0; g_settle = 0;
 }
 
 static FMX_HOT2 void held_remove(int note)
@@ -90,6 +93,17 @@ static FMX_HOT2 void held_remove(int note)
 }
 
 /* a note: velocity 0..1, accent 0/1, slide (a pattern's own glide, mono) */
+/* THE CORES' SHARE: a new voice goes to the core with less work, by what was measured: the effects' cost (on the second
+ * core) and a voice's, both smoothed over the blocks (plat_par_cycles; with no clock, the effects count as one voice) */
+static float g_cfx = 0.0f, g_cvo = 0.0f;           /* cycles a sample: the effects; one sounding voice */
+static int core_pick(int skip)
+{
+    int k;
+    float n0 = 0.0f, n1 = 0.0f, u = 1.0f;
+    for (k = 0; k < NV; k++) if (k != skip && VS[k].stage) { if (VS[k].core) n1 += 1.0f; else n0 += 1.0f; }
+    if (g_cvo > 0.0f) { u = g_cfx / g_cvo; if (u > (float)NV) u = (float)NV; }
+    return n1 + u < n0 ? 1 : 0;
+}
 static FMX_HOT2 void synth_note_on_r(int note, float vel, int accent, int slide)
 {
 #ifdef FMX_BENCH
@@ -116,15 +130,12 @@ static FMX_HOT2 void synth_note_on_r(int note, float vel, int accent, int slide)
         unsigned oldest = 0xffffffffu;
         int on = 0;
         for (k = 0; k < NV; k++) on += VS[k].stage != 0;
-        if (on < g_vlim) {                                    /* a free voice on the core with fewer sounding (the second core also has the effects: on a tie, the first) */
-            int c0 = 0, c1 = 0, want;
-            for (k = 0; k < NV; k++) if (VS[k].stage) { if (VS[k].core) c1++; else c0++; }
-            want = c1 < c0 ? 1 : 0;
-            for (k = 0; k < NV; k++) if (VS[k].stage == 0 && VS[k].core == want) { pick = k; break; }
-            if (pick < 0) for (k = 0; k < NV; k++) if (VS[k].stage == 0) { pick = k; break; }
-        }
+        if (on < g_vlim) for (k = 0; k < NV; k++) if (VS[k].stage == 0) { pick = k; break; }   /* a free voice (its core is chosen below) */
+        /* no free voice: one in its release (the quietest by its envelope), else the oldest held */
+        if (pick < 0) { float lo = 2.0f; for (k = 0; k < NV; k++) if (VS[k].stage == 3 && VS[k].env < lo) { lo = VS[k].env; pick = k; } }
         if (pick < 0) for (k = 0; k < NV; k++) if (VS[k].stage && VS[k].age < oldest) { oldest = VS[k].age; pick = k; }
         if (pick < 0) pick = 0;
+        VS[pick].core = core_pick(pick);
         voice_on(&VS[pick], &P, f, na);
         VS[pick].vel = vel; VS[pick].evid = note; VS[pick].age = ++v_age;
         if (P.glide > 0.0f && v_lastf > 0.0f) voice_glide(&VS[pick], &P, v_lastf, f, P.glide);
@@ -241,8 +252,9 @@ static FMX_HOT void voices_run(int core)
     for (i = 0; i < n; i++) {
         float acc = 0.0f;
         X->cx = ch_v[i][0]; X->cy = ch_v[i][1]; X->cz = ch_v[i][2]; X->lm = ch_v[i][3];
-        for (k = core; k < NV; k += 2)
-            if (VS[k].stage) acc += voice_sample(&VS[k], &P);
+        for (k = 0; k < NV; k++)
+            if (VS[k].core != core) continue;
+            else if (VS[k].stage) acc += voice_sample(&VS[k], &P);
             else if (VS[k].xf != 0.0f) { acc += VS[k].xf; VS[k].xf *= 0.9887f; if (fabsf(VS[k].xf) < 1e-6f) VS[k].xf = 0.0f; }
         vmix[core][i] = acc;
     }
@@ -306,32 +318,63 @@ static FMX_HOT void fx_run(void)                    /* the effects on the voices
     }
     fx_pk = pk;
 }
+static uint32_t c1_fx, c1_vo;                /* the second core's effects and voices this block (the clock's cycles) */
 static FMX_HOT void core1_job(uint32_t arg)
 {
 #ifdef FMX_BENCH
     uint32_t t = BN_NOW();
 #endif
+    uint32_t a = FMX_FAR(plat_par_cycles)(), b;
     (void)arg;
     fx_run();
+    b = FMX_FAR(plat_par_cycles)();
     voices_run(1);
+    c1_fx = b - a; c1_vo = FMX_FAR(plat_par_cycles)() - b;
 #ifdef FMX_BENCH
     bn_c1 = BN_NOW() - t;
 #endif
 }
 
-static FMX_HOT void guard_cut(void)          /* fewer voices than now sound: the oldest go, with a 2 ms fade */
+static FMX_HOT void guard_cut(void)          /* fewer voices than now sound: the ones in their release first (the quietest), then the oldest, with a 2 ms fade */
 {
     int k, on = 0;
     for (k = 0; k < NV; k++) on += VS[k].stage != 0;
     while (on > g_vlim) {
-        int pick = -1, c0 = 0, c1 = 0, from; unsigned oldest = 0xffffffffu;
+        int pick = -1, c0 = 0, c1 = 0, from; unsigned oldest = 0xffffffffu; float lo = 2.0f;
         for (k = 0; k < NV; k++) if (VS[k].stage) { if (VS[k].core) c1++; else c0++; }
-        from = c1 >= c0 ? 1 : 0;                      /* from the busier core (the second has the effects too) */
-        for (k = 0; k < NV; k++) if (VS[k].stage && VS[k].core == from && VS[k].age < oldest) { oldest = VS[k].age; pick = k; }
+        from = (float)c1 + (g_cvo > 0.0f ? g_cfx / g_cvo : 1.0f) >= (float)c0 ? 1 : 0;   /* from the busier core (the second has the effects too) */
+        for (k = 0; k < NV; k++) if (VS[k].stage == 3 && VS[k].env < lo) { lo = VS[k].env; pick = k; }
+        if (pick < 0) for (k = 0; k < NV; k++) if (VS[k].stage && VS[k].core == from && VS[k].age < oldest) { oldest = VS[k].age; pick = k; }
         if (pick < 0) break;
         VS[pick].xf += VS[pick].last; VS[pick].last = 0.0f; VS[pick].stage = 0;
         on--;
     }
+}
+/* The relief, a step at a time (proto.c: g_dos_off, g_osc_cap, g_uni_cap, g_grmax), before voices are cut, so a heavy sound
+ * keeps its notes and a single voice that is too heavy for a core (unison 5 with oversampled oscillators, two filters
+ * and a distortion at 2X: more than a core) cannot hold the processor until the unit resets. 1: a step was taken. */
+static int guard_relieve(int on)
+{
+    if (P.engine == ENG_GRAN && P.gsmp) {
+        if (g_grmax > 4) { g_grmax = g_grmax * 2 / 3; if (g_grmax < 4) g_grmax = 4; return 1; }   /* the cloud thins (24, 16, 10, 6, 4 at once), no note is lost */
+        if (P.gr.gdist != D_OFF && P.gr.goversample && !g_dos_off) { g_dos_off = 1; return 1; }
+        return 0;
+    }
+    if (P.dist != D_OFF && P.oversample && !g_dos_off) { g_dos_off = 1; return 1; }
+    if (P.osc_os >= 2 && g_osc_cap > 1) { g_osc_cap = 1; return 1; }
+    {   /* unison: one fewer at a time, down to two while several notes sound (a voice is cut before a lead loses its width), to one alone */
+        int u = P.uni < g_uni_cap ? P.uni : g_uni_cap;
+        if (u > (on > 1 ? 2 : 1)) { g_uni_cap = u - 1; return 1; }
+    }
+    return 0;
+}
+static void guard_restore(void)                     /* the other way: the voices first, then what was made cheaper, last taken first */
+{
+    if (g_vlim < NV) g_vlim++;
+    else if (g_uni_cap < NU) g_uni_cap++;
+    else if (g_osc_cap < 8) g_osc_cap = 8;
+    else if (g_dos_off) g_dos_off = 0;
+    else if (g_grmax < GRN) { g_grmax += 3; if (g_grmax > GRN) g_grmax = GRN; }
 }
 static FMX_HOT void synth_render_(int32_t *out, int frames);
 /* The guard's clock is the time that passes (plat_par_cycles: TIMER4 on the FM-1, 24 MHz scaled to 360), not core 0's
@@ -360,12 +403,46 @@ static FMX_HOT void synth_render(int32_t *out, int frames)
     g_load = (float)dt / ((float)frames * ((float)FMX_FAR(plat_cycles_hz)() / 44100.0f));
     g_lavg += 0.25f * (g_load - g_lavg);            /* (over about four renders, 25 ms: one busy render is not a trend) */
     for (k = 0; k < NV; k++) on += VS[k].stage != 0;
-    if (on > 1 && (g_load > 0.98f || g_lavg > 0.88f)) {   /* too much (or this very render nearly overran): one voice fewer */
-        g_calm = 0; g_vlim = on - 1; guard_cut(); g_lavg = 0.8f;
-    } else if (g_lavg < 0.75f) {                    /* room again: one more voice every quarter second */
+#ifdef FMX_NOGUARD
+    on = 0;                                         /* (a bench build that measures the whole load: no voice is cut) */
+#endif
+    if (g_settle > 0) g_settle -= frames;
+    if (on > 0 && (g_load > 0.98f || g_lavg > 0.88f)) {   /* too much (or this very render nearly overran): a step of relief, */
+        g_calm = 0;
+        if (g_settle <= 0 || g_load > 1.1f) {       /* once the last one has had 40 ms to tell (unless a render overran outright) */
+            g_lavg = 0.8f; g_settle = 1764;
+            if (g_backoff < 8) g_backoff++;          /* (each time, the room has to last longer before anything comes back) */
+            if (!FMX_FAR(guard_relieve)(on) && on > 1) { g_vlim = on - 1; guard_cut(); }   /* nothing left to make cheaper: one voice fewer */
+        }
+    } else if (g_lavg < 0.75f) {                    /* room again: a step back every quarter second (longer after overloads) */
         g_calm += (uint32_t)frames;
-        if (g_calm > 11025u && g_vlim < NV) { g_vlim++; g_calm = 0; }
+        if (g_calm > 11025u * (1u + (uint32_t)g_backoff)) { FMX_FAR(guard_restore)(); g_calm = 0; }
     } else g_calm = 0;
+}
+static uint32_t c0_vo;
+/* and while they sound: a voice moves to the other core when one core's work (smoothed) is more than a voice's above the
+ * other's, at most once in 32 blocks (46 ms). Between blocks, so nothing of it is heard: a voice's state is all its own, and
+ * what a core keeps for its voices (the routed patch, the chaos) is the same on both. A voice that grows (grains born after
+ * its note) or a long release can leave the first choice uneven: this evens it. */
+static float g_l0, g_l1;                    /* each core's work, cycles a sample, smoothed */
+static int g_even_wait;
+static void core_even(float l0, float l1)
+{
+    int k, n0 = 0, n1 = 0, from, pick = -1;
+    float d, cv;
+    g_l0 += 0.03f * (l0 - g_l0); g_l1 += 0.03f * (l1 - g_l1);   /* (over about 50 ms: grains come in bursts) */
+    if (g_even_wait > 0) { g_even_wait--; return; }
+    for (k = 0; k < NV; k++) if (VS[k].stage) { if (VS[k].core) n1++; else n0++; }
+    from = g_l0 > g_l1 ? 0 : 1;
+    d = from ? g_l1 - g_l0 : g_l0 - g_l1;
+    if ((from ? n1 : n0) == 0) return;
+    cv = (from ? g_l1 - g_cfx : g_l0) / (float)(from ? n1 : n0);   /* a voice on the busier core */
+    if (cv <= 0.0f || d < 1.1f * cv) return;                      /* (moving it would not lower the busier one: within a voice) */
+    { unsigned newest = 0; for (k = 0; k < NV; k++) if (VS[k].stage && VS[k].core == from && VS[k].age >= newest) { newest = VS[k].age; pick = k; } }
+    if (pick < 0) return;
+    VS[pick].core = !from;
+    if (from) { g_l1 -= cv; g_l0 += cv; } else { g_l0 -= cv; g_l1 += cv; }
+    g_even_wait = 32;
 }
 static FMX_HOT void synth_render_(int32_t *out, int frames)
 {
@@ -388,12 +465,20 @@ static FMX_HOT void synth_render_(int32_t *out, int frames)
             if (FMX_FAR(plat_par_run)(core1_job, 0)) par = 1; else { g_cores2 = 0; g_core_lost = 1; }
         }
 #endif
-        voices_run(0);
+        { uint32_t a = FMX_FAR(plat_par_cycles)(); voices_run(0); c0_vo = FMX_FAR(plat_par_cycles)() - a; }
 #ifdef FMX_FM1
         if (par && FMX_FAR(plat_par_wait)() < 0) { par = 0; g_cores2 = 0; g_core_lost = 1; }   /* it failed (and is off now): its work here, from now on (half the voices fit) */
         if (par) FMX_FAR(plat_par_sync)();
 #endif
         if (!par) core1_job(0);
+        {                                           /* the cores' share: what the effects and a voice cost (a sample) */
+            int nv = 0;
+            for (i = 0; i < NV; i++) nv += VS[i].stage != 0;
+            float cf = (float)c1_fx / (float)n, cv = nv ? (float)(c0_vo + c1_vo) / (float)(n * nv) : 0.0f;
+            g_cfx += g_cfx > 0.0f ? 0.05f * (cf - g_cfx) : cf;         /* (the first measure as it is: not grown from zero) */
+            if (nv) g_cvo += g_cvo > 0.0f ? 0.05f * (cv - g_cvo) : cv;
+            FMX_FAR(core_even)((float)c0_vo / (float)n, (float)(c1_vo + c1_fx) / (float)n);
+        }
         for (i = 0; i < n; i++) {                   /* the voices of both cores, the tape: into the ring for the effects */
             float acc = vmix[0][i] + vmix[1][i];
             g_cz = ch_v[i][2];                      /* (the tape's dropouts follow the chaos's Z) */

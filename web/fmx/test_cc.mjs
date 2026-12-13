@@ -47,7 +47,7 @@ press(B.REC); run(30);
 m.web_midi(0xB0, 30, 0); run(30); ok(val('uni') === '5', 'REC alone while waiting: UNISON has no CC any more');
 
 // the map page, the flash, a reboot
-press(B.GLO); press(B.GLO); press(B.GLO); m.rv_enc(1, 1); run(40);
+press(B.GLO); press(B.GLO); press(B.GLO); m.rv_enc(0, 1); run(40);
 ok(cstr(m.web_page_title()) === 'CC MAP', 'GLOBAL 3, row 2: ' + cstr(m.web_page_title()));
 dump('map_page');
 for (let i = 0; i < 8; i++) run(250);
@@ -55,7 +55,7 @@ ok(m.rv_store_len(9) > 50, `map in the flash (${m.rv_store_len(9)} B)`);
 m.rv_boot(); run(100); m.web_preset_load(0); run(40);
 m.web_midi(0xB0, 31, 127); run(30); ok(val('wf1') === '3', 'after a reboot CC 31 still drives WAVE');
 // the CC MAP page: the selected entry's CC below 0 takes it away
-press(B.GLO); press(B.GLO); press(B.GLO); m.rv_enc(1, 1); run(40);
+press(B.GLO); press(B.GLO); press(B.GLO); m.rv_enc(0, 1); run(40);
 const before = cstr(m.web_page_title());
 for (let i = 0; i < 20; i++) { m.rv_enc(2, 1); run(20); }         // the last entry (WAVE, CC 31)
 m.rv_enc(3, -40); run(40); dump('map_removed');

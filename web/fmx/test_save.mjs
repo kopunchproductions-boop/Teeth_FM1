@@ -69,7 +69,7 @@ m.web_preset_load(0); run(50);
 press(B.HOME); press(B.LFO); press(B.LFO); run(40);
 ok(cstr(m.web_page_title()) === 'LFO 1  SHAPE', cstr(m.web_page_title()));
 turn(K1, 1); turn(K3, -30); turn(K4, 40); run(40); dump('lfo_shape');
-m.rv_enc(1, 1); run(40); ok(cstr(m.web_page_title()) === 'LFO 1  POINTS', cstr(m.web_page_title()));
+m.rv_enc(0, 1); run(40); ok(cstr(m.web_page_title()) === 'LFO 1  POINTS', cstr(m.web_page_title()));
 turn(K1, 3); turn(K2, 1); run(40); dump('lfo_points');
 press(B.LFO); press(B.LFO); press(B.LFO); run(40);   // round to LFO 1
 dump('lfo_wave_custom');

@@ -79,6 +79,7 @@ static const fmx_field_t FMX_FIELDS[] = {
     {"bal1", (uint16_t)__builtin_offsetof(patch_t, bal1), 0, 0},
     {"bal2", (uint16_t)__builtin_offsetof(patch_t, bal2), 0, 0},
     {"baln", (uint16_t)__builtin_offsetof(patch_t, baln), 0, 0},
+    {"finv", (uint16_t)__builtin_offsetof(patch_t, finv), 0, 1},
     {"mono", (uint16_t)__builtin_offsetof(patch_t, mono), 0, 1},
     {"legato", (uint16_t)__builtin_offsetof(patch_t, legato), 0, 1},
     {"glide", (uint16_t)__builtin_offsetof(patch_t, glide), 0, 0},
@@ -358,6 +359,7 @@ static const fmx_field_t FMX_FIELDS[] = {
     {"gr.gdchar", (uint16_t)__builtin_offsetof(patch_t, gr.gdchar), 0, 0},
     {"gr.goversample", (uint16_t)__builtin_offsetof(patch_t, gr.goversample), 0, 1},
     {"gr.gdistpos", (uint16_t)__builtin_offsetof(patch_t, gr.gdistpos), 0, 1},
+    {"gr.ginv", (uint16_t)__builtin_offsetof(patch_t, gr.ginv), 0, 1},
     {"age", (uint16_t)__builtin_offsetof(patch_t, age), 0, 0},
     {"ch_mode", (uint16_t)__builtin_offsetof(patch_t, ch_mode), 0, 1},
     {"ch_slope", (uint16_t)__builtin_offsetof(patch_t, ch_slope), 0, 0},
@@ -479,4 +481,4 @@ static const fmx_field_t FMX_FIELDS[] = {
     {"fx.clip.truepeak", (uint16_t)__builtin_offsetof(chain_p, clip.truepeak), 1, 1},
     {"fx.master", (uint16_t)__builtin_offsetof(chain_p, master), 1, 0},
 };
-#define FMX_NFIELDS 476
+#define FMX_NFIELDS 478

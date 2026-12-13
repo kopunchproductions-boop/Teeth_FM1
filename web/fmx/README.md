@@ -28,8 +28,8 @@ Non servono emscripten né wasi: `web/fmx/libc` contiene la memoria, le stringhe
 
 | Controllo | Funzione |
 |---|---|
-| SELECT | tutte le pagine in ordine |
-| ALGO | la seconda fila di controlli della pagina (e ritorno); a ogni cambio di pagina si riparte dalla prima |
+| ALGO | tutte le pagine in ordine |
+| SELECT | le file della pagina: dalla fila in alto a quella in basso, poi alla seconda fila (e alla sua parte bassa) e ritorno; a ogni cambio di pagina si riparte dalla prima |
 | KNOB 1–4 | i quattro controlli della pagina |
 | PRESET | i suoni |
 | EDIT | oscillatori (o grani, con il motore granulare) |
@@ -55,13 +55,19 @@ Numeri di programma: 0–14 i suoni di fabbrica, 15–62 U01–U48. Li richiaman
 
 Nell'emulatore i suoni restano nel browser; *Export sounds* e *Import* li portano in un file.
 
-## Pagine su due file
+## Pagine su più file
 
-Ogni pagina ha fino a due file di quattro controlli: ALGO passa dall'una all'altra, il titolo della sezione mostra 1/2 o 2/2. Le sezioni hanno ora OSC 4 pagine, FILTER 4, ENV 2, LFO 4, MATRIX 1, FX 5, GLOBAL 3. L'ordine e le coppie sono in `pages_arrange()` (fmx_ui.c): un titolo con `+` è la seconda fila della pagina prima.
+Ogni pagina ha una fila di quattro controlli in alto e, al posto del disegno, può averne una in basso; alcune hanno anche una seconda fila che prende il posto di quella in alto (il titolo della sezione mostra 1/2 o 2/2). SELECT passa dalla fila in alto a quella in basso, poi alla seconda fila e alla sua parte bassa; `>` nel titolo indica su quale parte lavorano i knob. L'ordine è in `pages_arrange()` (fmx_ui.c): un titolo con `+` è la seconda fila della pagina prima, uno con `_` è la sua fila in basso.
 
-Una fila senza controlli (per esempio la seconda di FX 2 con TYPE su OFF) non viene offerta, e nemmeno quelle di un modulo spento: EQ e CLIPPER quando sono spenti in FX CHAIN, ROUTING quando il filtro 2 è OFF, la seconda fila di DRIVE quando la distorsione è OFF (lo stesso per il granulare). Una pagina che resta senza file sparisce dal giro di SELECT. Il conteggio nell'intestazione segue.
+Una fila in basso può essere solo disegnata: nessun knob o interruttore, i knob la cambiano e il disegno la mostra (il valore compare per un momento nell'intestazione). Sono così:
 
-La seconda fila di OSC 2 ha anche dei controlli in basso, al posto del simbolo (MODE semitoni/ratio e SYNC): ALGO passa da fila 1 a fila 2 alla parte bassa; `>` nel titolo indica su quale metà lavorano i knob.
+- FILTERS (e G FILTERS): in alto il tipo di FILTER 1, FILTER 2 e DRIVE; in basso ROUTING: POSITION della distorsione (prima o dopo entrambi i filtri; in serie anche fra i due), ROUTE (serie / parallelo) e ORDER (F1 > F2 o F2 > F1).
+- EFFECTS: in alto FX 1, FX 2, EQ e CLIP; in basso CHAIN: POSITION (EQ e CLIP prima o dopo entrambi gli effetti, nei sei ordini possibili), ROUTE (serie / parallelo) e ORDER (FX1 > FX2 o FX2 > FX1).
+- GRAIN: in basso SAMPLE, la forma d'onda del campione scelto con la posizione di lettura.
+
+Le pagine dei filtri hanno TYPE, CUTOFF e RESO in alto e in basso i controlli del tipo scelto (ACCENT e HP per ACID, SLOPE, WIDTH, SPREAD, RATIO, LEVEL 2, RING, MODE, DAMP). ENV MOD, DRIVE e DECAY dei filtri non hanno più un controllo: i suoni salvati e i preset li tengono, INIT parte senza inviluppo sul filtro. La pagina DRIVE ha TYPE, DRIVE, MIX e CHAR in alto, 2X OS in basso; i bilanciamenti verso il filtro 2 sono in TO F2.
+
+Una fila senza controlli (per esempio quella di FX 2 con TYPE su OFF) non viene offerta, e nemmeno quelle di un modulo spento. Una pagina che resta senza file sparisce dal giro di ALGO. Il conteggio nell'intestazione segue.
 
 ## 2 > 1 MOD
 
@@ -75,7 +81,7 @@ GLOBAL, prima pagina: MACRO 1–4. Sono sorgenti della matrice (MACRO 1–4 in S
 
 Qualsiasi controllo di una pagina può seguire un CC. Si tiene REC e si gira il suo knob: nell'intestazione compare LEARN e REC lampeggia. Il primo CC che arriva prende quel controllo. Se invece, mentre aspetta, si preme REC da solo, il controllo perde il suo CC. Un CC guida un solo controllo e un controllo ha un solo CC. Il valore copre tutto il campo del controllo: i selettori a scatti, i pulsanti accesi da 64 in su.
 
-La mappa è del synth, non dei suoni. Sta nella flash (lo slot del banco A) come testo `CC=titolo pagina|variante|controllo`, quindi resta valida anche se le pagine cambiano ordine. GLOBAL → CC MAP la elenca e permette di cambiare il numero di un CC; sotto lo 0 la voce si cancella. Finché non la si tocca, vale una mappa di partenza: 74 cutoff, 71 risonanza, 16 env mod (filtro 1); 73 attack, 75 decay, 70 sustain, 72 release (ENV 1); 17 drive, 18 AGE, 19 rate LFO 1, 20 FM, 21 glide, 7 master. Il CC dei preset, se impostato, ha la precedenza; 120 e 123 spengono sempre le note.
+La mappa è del synth, non dei suoni. Sta nella flash (lo slot del banco A) come testo `CC=titolo pagina|variante|controllo`, quindi resta valida anche se le pagine cambiano ordine. GLOBAL → CC MAP la elenca e permette di cambiare il numero di un CC; sotto lo 0 la voce si cancella. Finché non la si tocca, vale una mappa di partenza: 74 cutoff, 71 risonanza (filtro 1); 73 attack, 75 decay, 70 sustain, 72 release (ENV 1); 17 drive, 18 AGE, 19 rate LFO 1, 20 FM, 21 glide, 7 master. Il CC dei preset, se impostato, ha la precedenza; 120 e 123 spengono sempre le note.
 
 ## LFO: i punti
 
@@ -89,3 +95,5 @@ LFO → pagine SHAPE e POINTS: POINT sceglie il punto (segnato sulla forma), X Y
 ## Carico
 
 Con tre note tenute, nel browser il suono più pesante (GRAIN DRONE, GLITCH PERC) chiede circa un terzo del tempo reale su un core da PC. Sull'FM-1 (360 MHz) questo non basta. Prima del firmware vero servono l'ottimizzazione dell'oversampling già in programma e altre riduzioni.
+
+Sull'FM-1 le voci si dividono fra i due core secondo il carico misurato (il secondo ha anche gli effetti), e passano da un core all'altro mentre suonano quando uno resta indietro di più di una voce. Quando il processore non ce la fa, la guardia alleggerisce il suono un passo alla volta, con 40 ms fra un passo e l'altro, prima di togliere una nota: meno grani insieme (fino a 4 per voce, quelli in più sfumano in 6 ms), il 2X della distorsione spento (la latenza resta la stessa), gli oscillatori a 1X, una voce di unison in meno (fino a 2 con più note, fino a 1 con una nota sola). Quando c'è di nuovo spazio rimette tutto, in ordine inverso, un passo ogni quarto di secondo; dopo ogni sovraccarico aspetta più a lungo. Così anche una voce sola troppo pesante per un core (unison 5, oscillatori a 4X o 8X, due filtri, una distorsione a 2X: fino al 170% di un core nell'emulatore) scende sotto l'80% invece di tenere occupato il processore.
