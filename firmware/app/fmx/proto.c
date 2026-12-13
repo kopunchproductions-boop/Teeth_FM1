@@ -374,7 +374,8 @@ static inline FMX_HOT2 float hb_dn(hb_t *h, int lvl, float a, float b)
     h->a[h->q] = a;
     return 0.5f * h->a[(h->q + d->nh / 2 - 1) & 15] + hb_even(h, d, b);
 }
-static void os_init(void) { }
+static void diode_tab_init(void);
+static void os_init(void) { diode_tab_init(); }
 typedef struct {
     hb_t u, d;
     float dry[32]; int dw;                         /* the dry signal, delayed by the oversampling's latency (29 samples) for MIX */
@@ -382,6 +383,7 @@ typedef struct {
     float x1[3], y1[3];                            /* two DC blockers inside the stateful distortions */
     float lp, hv, hv2, fn1, fn2, fz[8];                        /* op-amp bandwidth state, the diode pair's last solution, the fuzz's two noise states */
     float hold; int cnt;                           /* the crusher's held sample and its counter */
+    int ckd; float ckg, ckch, ckfs, ck[12];        /* the shaper's coefficients (shape_coef) for this type, drive, character and rate */
 } os_t;
 
 /* A one-pole DC blocker at about 15 Hz, for the stages that make a DC offset. */
@@ -395,7 +397,7 @@ static FMX_HOT2 float dcblock(os_t *os, int k, float fsr, float x)
 /* One triode stage: a grid that clamps softly once it conducts, a plate current that follows the 3/2 power law and
  * cuts off below the bias, inverted, scaled to unit gain for small signals. s0 is the bias (how far above cutoff
  * the grid sits): low = cold, the cutoff side clips and the 2nd harmonic is strong; high = hot, the grid side clips. */
-static FMX_HOT2 float triode(float v, float s0)
+static __attribute__((unused)) float triode(float v, float s0)   /* (the reference: the shapers use triode_k) */
 {
     float vg = v > 0.0f ? 0.6f * tanhf(v * (1.0f / 0.6f)) : v;
     float a = vg + s0, ip = a > 0.0f ? a * sqrtf(a) : 0.0f;
@@ -406,7 +408,7 @@ static FMX_HOT2 float triode(float v, float s0)
 /* A pair of silicon diodes to ground behind a resistor, solved for the output voltage (Newton, from the last
  * solution): linear for small signals, then it holds at about 0.6 V with a knee as soft as a real diode's.
  * The curve has no memory, so the firmware can read it from a table. */
-static FMX_HOT2 float diode_pair(float *hv, float vin)
+static __attribute__((unused)) float diode_pair(float *hv, float vin)   /* (the reference: the shapers use diode_lut) */
 {
     const float R = 1000.0f, Is = 2.5e-9f, vt = 0.0494f;
     float v = *hv;
@@ -421,8 +423,60 @@ static FMX_HOT2 float diode_pair(float *hv, float vin)
     return v;
 }
 
+/* THE DIODE PAIR FROM A TABLE (what the shapers use): the curve diode_pair solves, worked out once (bisection, to float
+ * precision) at DT_N + 1 points over 0..DT_X volts, read with linear interpolation (within 2.5e-5 of the exact solution,
+ * under -85 dB); odd, so the negative side is the positive mirrored; past DT_X the diode's own law, (vin - v) / R = Is e^(v/vt),
+ * from the table's last value (within 6e-5). Newton from the last solution cost five expf and ten divisions a call: two calls
+ * a sample in HARD and FUZZ, twice that with the oversampling, a quarter of a core for one voice. The table also gives the
+ * exact solution where Newton, with its step limit, lagged a fast edge by a sample. */
+#define DT_N 1024
+#define DT_X 8.0f
+#ifdef FMX_RAMBSS
+static float g_dtab[DT_N + 2] FMX_RAMBSS;          /* (4 KB: in the main RAM on the FM-1, outside the pool) */
+#else
+static float g_dtab[DT_N + 2];
+#endif
+static volatile int g_dtab_ok;
+static void diode_tab_init(void)
+{
+    const float R = 1000.0f, Is = 2.5e-9f, vt = 0.0494f;
+    int i, it;
+    if (g_dtab_ok) return;
+    for (i = 0; i <= DT_N + 1; i++) {
+        float vin = DT_X * (float)i / (float)DT_N, lo = 0.0f, hi = vin < 1.0f ? vin : 1.0f;
+        for (it = 0; it < 32; it++) {                 /* f(v) = (vin - v) / R - 2 Is sinh(v / vt) falls with v: its root */
+            float m = 0.5f * (lo + hi), e = FMX_FAR(expf)(m / vt);   /* (from the flash: the RAM expf through a pointer) */
+            if ((vin - m) / R - Is * (e - 1.0f / e) > 0.0f) lo = m; else hi = m;
+        }
+        g_dtab[i] = 0.5f * (lo + hi);
+    }
+    g_dtab_ok = 1;
+}
+static inline FMX_HOT2 float diode_lut(float vin)
+{
+    float a = fabsf(vin), u, y;
+    int i;
+    if (!g_dtab_ok) FMX_FAR(diode_tab_init)();       /* (os_init does it at the start; this only for a caller that did not) */
+    if (a < DT_X) {
+        u = a * ((float)DT_N / DT_X); i = (int)u; u -= (float)i;
+        y = g_dtab[i] + u * (g_dtab[i + 1] - g_dtab[i]);
+    } else {                                          /* (also a NaN: no table index from it) */
+        y = 0.0494f * logf((a - g_dtab[DT_N]) * (1.0f / (1000.0f * 2.5e-9f)));
+        if (y > 1.0f) y = 1.0f;                       /* (the Newton's own limit) */
+    }
+    return vin < 0.0f ? -y : y;
+}
+
+/* triode() with what depends on the bias alone worked out beforehand (shape_coef): ip0 = s0^1.5, ig = 1 / (1.5 sqrt(s0)) */
+static inline FMX_HOT2 float triode_k(float v, float s0, float ip0, float ig)
+{
+    float vg = v > 0.0f ? 0.6f * tanhf(v * (1.0f / 0.6f)) : v;
+    float a = vg + s0, ip = a > 0.0f ? a * sqrtf(a) : 0.0f;
+    return -(ip - ip0) * ig;
+}
+
 /* Chebyshev polynomial of order n of t in [-1, 1], by recurrence. */
-static FMX_HOT2 float cheb_t(int n, float t)
+static __attribute__((unused)) float cheb_t(int n, float t)
 {
     float a = 1.0f, b = t, c;
     int i;
@@ -432,17 +486,77 @@ static FMX_HOT2 float cheb_t(int n, float t)
 }
 
 /* A one-pole low-pass. */
-static FMX_HOT2 float lp1(float *st, float fc, float fsr, float x)
+static __attribute__((unused)) float lp1(float *st, float fc, float fsr, float x)   /* (the shapers use lpk, the coefficient worked out beforehand) */
 {
     *st += (1.0f - expf(-TWO_PI * fc / fsr)) * (x - *st);
     return *st;
+}
+
+/* lp1 with its coefficient (1 - e^(-2 pi fc / fsr)) given */
+static inline __attribute__((always_inline)) float lpk(float *st, float a, float x) { *st += a * (x - *st); return *st; }
+
+/* THE SHAPERS' COEFFICIENTS: everything in a shaper that depends only on its type, the drive, the character and the rate
+ * (the low-passes' coefficients, the powers of the drive, the triodes' bias terms, CHEB's weights, the crusher's steps),
+ * worked out when one of those changes rather than every sample: the patch moves them once a block (or a sample, with the
+ * matrix on DRIVE: then it costs what it did). The sound is the same, to the float rounding. */
+static FMX_HOT2 void shape_coef(os_t *os, const patch_t *P, float fsr)
+{
+    float g = P->drive, ch = P->dchar, *c = os->ck;
+    int k, n;
+    os->ckd = P->dist; os->ckg = g; os->ckch = ch; os->ckfs = fsr;
+    switch (P->dist) {
+    case D_HARD: {
+        float G = 1.0f + (g - 1.0f) * 8.0f, fc = 250000.0f / G > 0.45f * fsr ? 0.45f * fsr : 250000.0f / G, fr = (g - 1.0f) * (1.0f / 29.0f);
+        c[0] = 1.0f - expf(-TWO_PI * fc / fsr);       /* the op-amp's bandwidth */
+        c[1] = 1.0f - expf(-TWO_PI * 40.0f / fsr);    /* its lower gain below 40 Hz */
+        c[2] = 1.0f - expf(-TWO_PI * 1200.0f / fsr);  /* the presence */
+        c[3] = G; c[4] = 1.0f + 0.35f * (G - 1.0f); c[5] = 1.0f + (g - 1.0f) * 0.4f; c[6] = fr; c[7] = 0.45f * fr * fr;
+        break;
+    }
+    case D_TUBE: {
+        float s0 = 0.4f + 3.0f * ch;
+        c[0] = 1.0f - expf(-TWO_PI * 400.0f / fsr);
+        c[1] = 1.0f - expf(-TWO_PI * 1200.0f / fsr);
+        c[2] = 1.3f * powf(g, 1.2f);
+        for (k = 0; k < 3; k++) {                     /* the three stages' biases: s0, s0 + 1, s0 + 0.5 */
+            float s = s0 + (k == 0 ? 0.0f : k == 1 ? 1.0f : 0.5f), r = sqrtf(s);
+            c[3 + 3 * k] = s; c[4 + 3 * k] = s * r; c[5 + 3 * k] = 1.0f / (1.5f * r);
+        }
+        break;
+    }
+    case D_FUZZ: {
+        float G1 = 1.0f + (g - 1.0f) * 3.0f, fc = 400000.0f / G1 > 0.45f * fsr ? 0.45f * fsr : 400000.0f / G1;
+        c[0] = 1.0f - expf(-TWO_PI * fc / fsr);
+        c[1] = 1.0f - expf(-TWO_PI * 450.0f / fsr);
+        c[2] = 1.0f - expf(-TWO_PI * 1800.0f / fsr);
+        c[3] = G1;
+        break;
+    }
+    case D_FOLD: c[0] = 1.1f * powf(g, 0.9f); c[1] = 1.0f + 0.03f * g; break;
+    case D_CHEB: {                                    /* the weights of the odd orders 1..17, normalised */
+        float w = logf(g) * (1.0f / 3.4012f), centre = 1.0f + 14.0f * w, norm = 0.0f;
+        for (n = 1; n <= 17; n += 2) { float d = ((float)n - centre) * 0.4f; c[n >> 1] = expf(-0.5f * d * d); norm += c[n >> 1]; }
+        norm = 1.0f / norm;
+        for (k = 0; k < 9; k++) c[k] *= norm;
+        break;
+    }
+    case D_CRUSH: {
+        float lg = logf(g) * (1.0f / 3.4012f);
+        c[0] = exp2f(10.0f - 8.8f * lg - 1.0f);       /* the levels: bit depth falls from 10 to under 2 */
+        c[1] = 1.0f + 1.5f * lg;                      /* up to 2.5 times: the signal reaches full scale */
+        c[2] = (float)(1 + (int)(ch * ch * 40.0f));   /* samples held */
+        break;
+    }
+    default: break;
+    }
 }
 
 /* The shapers. G is the drive (1 to 30), CH the character control (0 to 1) of the ones that have one. fsr is the
  * rate the shaper runs at (the oversampled rate), because some of the stages have memory. */
 static FMX_HOT float shape(os_t *os, const patch_t *P, float x, float fsr)
 {
-    float g = P->drive, ch = P->dchar, u = g * x;
+    float g = P->drive, ch = P->dchar, u = g * x, *c = os->ck;
+    if (P->dist != os->ckd || g != os->ckg || ch != os->ckch || fsr != os->ckfs) shape_coef(os, P, fsr);
     switch (P->dist) {
     case D_SOFT: return tanhf(u);
     case D_HARD: {      /* After the ProCo RAT: an op-amp with the gain of the drive whose gain is lower below about 40 Hz (the highs
@@ -450,31 +564,31 @@ static FMX_HOT float shape(os_t *os, const patch_t *P, float x, float fsr)
                          * gain loses highs), rails at 4.5 V, two diodes to ground, then a second, lighter stage of the same
                          * kind, which sharpens the knee. It goes from clean through crunch to a flat-topped clip as the
                          * drive rises, instead of switching on. */
-        float G = 1.0f + (g - 1.0f) * 8.0f, Gl = 1.0f + 0.35f * (G - 1.0f), G2 = 1.0f + (g - 1.0f) * 0.4f;
-        float a = 1.0f - expf(-TWO_PI * (250000.0f / G > 0.45f * fsr ? 0.45f * fsr : 250000.0f / G) / fsr), lo, w, y;
-        lo = lp1(&os->fz[0], 40.0f, fsr, x);
-        os->lp += a * (0.1f * (Gl * lo + G * (x - lo)) - os->lp);
-        float fr = (g - 1.0f) * (1.0f / 29.0f), env, bias;
+        /* (shape_coef: c[0] the bandwidth, c[1] 40 Hz, c[2] 1200 Hz; c[3] G, c[4] the gain below 40 Hz, c[5] the second stage's, c[6] fr, c[7] 0.45 fr^2) */
+        float lo, w, y, env, bias;
+        lo = lpk(&os->fz[0], c[1], x);
+        os->lp += c[0] * (0.1f * (c[4] * lo + c[3] * (x - lo)) - os->lp);
         env = os->fz[3] += (fabsf(os->lp) > os->fz[3] ? 0.01f : 0.0005f) * (fabsf(os->lp) - os->fz[3]);
-        bias = 0.45f * fr * fr * env;                 /* an offset that follows the level of the signal: at the top of the range the first clip is
+        bias = c[7] * env;                            /* an offset that follows the level of the signal: at the top of the range the first clip is
                                                        * lopsided, the wave turns into a narrow pulse whose width changes with the level of the note */
         w = 4.5f * tanhf((os->lp + bias) * (1.0f / 4.5f));
-        y = dcblock(os, 0, fsr, diode_pair(&os->hv, w) * (1.0f / 0.6f));
-        y = diode_pair(&os->hv2, 0.6f * G2 * y) * (1.0f / 0.6f);
-        return y + 2.0f * fr * (y - lp1(&os->fz[4], 1200.0f, fsr, y));   /* presence: a treble lift after the clip that grows with the drive; a clipper
-                                                                          * cannot get any taller than its rails, so the extra bite has to come after it */
+        y = dcblock(os, 0, fsr, diode_lut(w) * (1.0f / 0.6f));
+        y = diode_lut(0.6f * c[5] * y) * (1.0f / 0.6f);
+        return y + 2.0f * c[6] * (y - lpk(&os->fz[4], c[2], y));   /* presence: a treble lift after the clip that grows with the drive; a clipper
+                                                                    * cannot get any taller than its rails, so the extra bite has to come after it */
     }
     case D_TUBE: {      /* Three triode-like stages with a DC blocker between them: a first, bright and asymmetric (even harmonics), a
                          * second that flips the asymmetry back and adds its own, and a last that clips both ways. CH is the
                          * bias, cold (0) to hot (1). */
-        float s0 = 0.4f + 3.0f * ch, y, xb = x + 0.8f * (x - lp1(&os->fz[0], 400.0f, fsr, x));
-        y = triode(1.3f * powf(g, 1.2f) * xb, s0);
+        /* (shape_coef: c[0] 400 Hz, c[1] 1200 Hz, c[2] 1.3 g^1.2; c[3..5], c[6..8], c[9..11] each stage's bias, bias^1.5, 1 / gain) */
+        float y, xb = x + 0.8f * (x - lpk(&os->fz[0], c[0], x));
+        y = triode_k(c[2] * xb, c[3], c[4], c[5]);
         y = dcblock(os, 0, fsr, y);
-        y = triode((0.8f + 0.12f * g) * y, s0 + 1.0f);
+        y = triode_k((0.8f + 0.12f * g) * y, c[6], c[7], c[8]);
         y = dcblock(os, 1, fsr, y);
-        y = triode((0.6f + 0.05f * g) * y, s0 + 0.5f);          /* a last, power-stage-like triode: both flanks hit their limits */
+        y = triode_k((0.6f + 0.05f * g) * y, c[9], c[10], c[11]);   /* a last, power-stage-like triode: both flanks hit their limits */
         y = dcblock(os, 2, fsr, y) * 1.4f;
-        return y + 1.2f * ((g - 1.0f) * (1.0f / 29.0f)) * (y - lp1(&os->fz[4], 1200.0f, fsr, y));   /* presence, as in the hard clip */
+        return y + 1.2f * ((g - 1.0f) * (1.0f / 29.0f)) * (y - lpk(&os->fz[4], c[1], y));   /* presence, as in the hard clip */
     }
     case D_FUZZ: {      /* After the Big Muff Pi, with a battery that can sag: two clipping stages in cascade, each an op-amp-like gain
                          * with a pair of diodes in its feedback, a coupling high-pass between them, then the tone control at its
@@ -482,36 +596,37 @@ static FMX_HOT float shape(os_t *os, const patch_t *P, float x, float fsr)
                          * sound, the muff's hollow, sizzling, endlessly sustained character. CH is the battery, 0 fresh to 1 nearly
                          * dead: a dead zone opens around the bias, wandering with a slow noise, so a note that dies away gates and
                          * sputters; and the second stage is biased off centre, adding even harmonics. */
-        float d, G1 = 1.0f + (g - 1.0f) * 3.0f, a, xs, w, y, f;
+        /* (shape_coef: c[0] the bandwidth, c[1] 450 Hz, c[2] 1800 Hz, c[3] G1) */
+        float d, xs, w, y, f;
         os->fn1 += 0.0004f * (rnd01() - 0.5f - os->fn1 * 4.0f);
         os->fn2 += 0.02f * (rnd01() - 0.5f - os->fn2 * 2.0f);
         f = 1.0f + ch * (2.5f * os->fn1 + 0.6f * os->fn2);
         if (f < 0.2f) f = 0.2f; else if (f > 2.0f) f = 2.0f;
         d = (0.0004f + 0.016f * ch * ch) * f;
         xs = x > d ? x - d : x < -d ? x + d : 0.0f;
-        a = 1.0f - expf(-TWO_PI * (400000.0f / G1 > 0.45f * fsr ? 0.45f * fsr : 400000.0f / G1) / fsr);
-        os->lp += a * (0.1f * G1 * xs - os->lp);
+        os->lp += c[0] * (0.1f * c[3] * xs - os->lp);
         w = 4.5f * tanhf(os->lp * (1.0f / 4.5f));
-        y = dcblock(os, 0, fsr, diode_pair(&os->hv, w) * (1.0f / 0.6f));
-        y = diode_pair(&os->hv2, 3.0f * y + 0.25f * ch) * (1.0f / 0.6f);
-        w = lp1(&os->fz[1], 450.0f, fsr, y);
-        y = 0.5f * w + 0.5f * (y - lp1(&os->fz[2], 1800.0f, fsr, y));
+        y = dcblock(os, 0, fsr, diode_lut(w) * (1.0f / 0.6f));
+        y = diode_lut(3.0f * y + 0.25f * ch) * (1.0f / 0.6f);
+        w = lpk(&os->fz[1], c[1], y);
+        y = 0.5f * w + 0.5f * (y - lpk(&os->fz[2], c[2], y));
         return 2.2f * dcblock(os, 1, fsr, y);
     }
     case D_FOLD: {      /* a triangle folder, twice: the drive enters as a power below one, so the first folds come in early and gently, and the top of the range is as before; the second stage's gain rises a little with the drive */
-        float y = fold(1.1f * powf(g, 0.9f) * x);
-        return fold(y * (1.0f + 0.03f * g));
+        float y = fold(c[0] * x);                     /* (c[0] 1.1 g^0.9, c[1] 1 + 0.03 g) */
+        return fold(y * c[1]);
     }
     case D_RECT: return 2.0f * fabsf(tanhf(u)) - 1.0f;
     case D_CHEB: {      /* a mix of odd Chebyshev orders of a clipped signal, centred on an order that climbs with the drive:
                          * at 1 it is the signal with a trace of 3rd, at 30 the 11th to 15th dominate */
-        float t = tanhf(6.0f * x), w = logf(g) * (1.0f / 3.4012f), centre = 1.0f + 14.0f * w, sum = 0.0f, norm = 0.0f;
+        /* (shape_coef: c[0..8] the weights of orders 1, 3 .. 17, normalised; the orders by one pass of the recurrence) */
+        float t = tanhf(6.0f * x), a = 1.0f, b = t, s = c[0] * t, tt = 2.0f * t, nx;
         int n;
-        for (n = 1; n <= 17; n += 2) {
-            float d = ((float)n - centre) * 0.4f, c = expf(-0.5f * d * d);
-            sum += c * cheb_t(n, t); norm += c;
+        for (n = 2; n <= 17; n++) {
+            nx = tt * b - a; a = b; b = nx;
+            if (n & 1) s += c[n >> 1] * b;
         }
-        return sum / norm;
+        return s;
     }
     default: return x;
     }
@@ -521,13 +636,13 @@ static FMX_HOT float shape(os_t *os, const patch_t *P, float x, float fsr)
  * CH sets how far the sample rate falls (held samples). There is no softening and no dither. */
 static FMX_HOT2 float crush(os_t *os, const patch_t *P, float x)
 {
-    float B = 10.0f - 8.8f * logf(P->drive) * (1.0f / 3.4012f), L = exp2f(B - 1.0f);
-    int N = 1 + (int)(P->dchar * P->dchar * 40.0f);
+    const float *c = os->ck;                         /* (shape_coef: c[0] the levels, c[1] the gain, c[2] the samples held) */
+    if (P->dist != os->ckd || P->drive != os->ckg || P->dchar != os->ckch || os->ckfs != FS) shape_coef(os, P, FS);
     if (os->cnt <= 0) {
-        float v = (1.0f + 1.5f * logf(P->drive) * (1.0f / 3.4012f)) * x;   /* up to 2.5 times: the signal reaches full scale, so the coarse steps break it */
+        float v = c[1] * x;                           /* up to 2.5 times: the signal reaches full scale, so the coarse steps break it */
         v = v > 1.0f ? 1.0f : v < -1.0f ? -1.0f : v;
-        os->hold = floorf(v * L + 0.5f) / L;
-        os->cnt = N;
+        os->hold = floorf(v * c[0] + 0.5f) / c[0];
+        os->cnt = (int)c[2];
     }
     os->cnt--;
     return os->hold;
@@ -570,7 +685,7 @@ static FMX_HOT float dist_proc(const patch_t *P, os_t *os, float x)
  * note would never stop. */
 enum { ELOOP_OFF, ELOOP_AD, ELOOP_ADR };
 enum { ES_IDLE, ES_A, ES_D, ES_S, ES_R };
-typedef struct { int seg, gate; float x, v, from; } env_t;
+typedef struct { int seg, gate; float x, v, from; float cc, ck, cden; } env_t;   /* cc, ck, cden: the curve the segment's shape was worked out for */
 
 static FMX_HOT2 float env_shape(float x, float c)       /* 0..1 to 0..1 */
 {
@@ -579,6 +694,15 @@ static FMX_HOT2 float env_shape(float x, float c)       /* 0..1 to 0..1 */
     if (c > 0.0f) { k = 7.0f * c; return (expf(k * x) - 1.0f) / (expf(k) - 1.0f); }
     k = -7.0f * c;
     return 1.0f - (expf(k * (1.0f - x)) - 1.0f) / (expf(k) - 1.0f);
+}
+/* the same for an envelope: 1 / (e^k - 1) kept while the curve stays, so a curved segment costs one expf a sample, not two
+ * and a division */
+static inline FMX_HOT2 float env_shape_e(env_t *e, float x, float c)
+{
+    if (c > -0.01f && c < 0.01f) return x;
+    if (c != e->cc) { float k = 7.0f * (c > 0.0f ? c : -c); e->cc = c; e->ck = k; e->cden = 1.0f / (expf(k) - 1.0f); }
+    if (c > 0.0f) return (expf(e->ck * x) - 1.0f) * e->cden;
+    return 1.0f - (expf(e->ck * (1.0f - x)) - 1.0f) * e->cden;
 }
 
 static inline __attribute__((always_inline)) void env_gate(env_t *e, int on)
@@ -595,7 +719,7 @@ static FMX_HOT float env_step(env_t *e, float a, float d, float s, float r, floa
     case ES_A:
         e->x += 1.0f / (a * FS + 1.0f);
         if (e->x >= 1.0f) { e->v = 1.0f; e->seg = ES_D; e->x = 0.0f; break; }
-        e->v = e->from + (1.0f - e->from) * env_shape(e->x, ca);
+        e->v = e->from + (1.0f - e->from) * env_shape_e(e, e->x, ca);
         break;
     case ES_D:
         e->x += 1.0f / (d * FS + 1.0f);
@@ -606,7 +730,7 @@ static FMX_HOT float env_step(env_t *e, float a, float d, float s, float r, floa
             else e->seg = ES_S;
             break;
         }
-        e->v = 1.0f - (1.0f - s) * env_shape(e->x, cd);
+        e->v = 1.0f - (1.0f - s) * env_shape_e(e, e->x, cd);
         break;
     case ES_S:
         e->v = s;
@@ -618,7 +742,7 @@ static FMX_HOT float env_step(env_t *e, float a, float d, float s, float r, floa
             e->seg = loop == ELOOP_ADR && keep ? ES_A : ES_IDLE;
             break;
         }
-        e->v = e->from * (1.0f - env_shape(e->x, cr));
+        e->v = e->from * (1.0f - env_shape_e(e, e->x, cr));
         break;
     default:
         e->v = 0.0f;
@@ -833,6 +957,21 @@ static FMX_HOT float lfo_step_m(lfo_t *s, const lfo_p *l, float m)
     return s->sm;
 }
 static float lfo_step(lfo_t *s, const lfo_p *l) { return lfo_step_m(s, l, g_lfomul * g_lfomv); }
+/* an LFO that no route of the matrix reads: only its clock runs (the phase, the fade's age, the random values drawn at each
+ * cycle), so it is where it should be the moment a route takes it; its shape and its slew are not worked out (the slew starts
+ * again from the shape's value then) */
+static inline FMX_HOT2 void lfo_tick(lfo_t *s, const lfo_p *l, float m)
+{
+    s->age += 1.0f / FS;
+    s->first = 1;
+    if (!s->done) {
+        s->ph += lfo_hz_m(l, m) / FS;
+        if (s->ph >= 1.0f) {
+            if (l->envmode) { s->ph = 1.0f - 1e-7f; s->done = 1; }
+            else { s->ph -= floorf(s->ph); s->from = s->cur = s->held; s->held = lfo_rnd(s); s->prev = s->next; s->next = lfo_rnd(s); }
+        }
+    }
+}
 
 /* --------------------------------------------------------------- voice --- */
 
@@ -844,8 +983,9 @@ static float lfo_step(lfo_t *s, const lfo_p *l) { return lfo_step_m(s, l, g_lfom
 #define CR 16                                   /* the control rate: filter coefficients, detunings and the like every 16 samples (2.8 kHz) */
 typedef struct { float s[4], lps, fenv; float sv[10][2]; short cb[CBN]; int cbw; float apx, apy, cdl;
                  int cr, cm; float cg, ck, cdm, c[10]; } filt_t;   /* cr: samples to the next coefficients (cm: for which mode); cg, ck, cdm, c: the coefficients */
-typedef struct { int on; float pos, inc; int len, age; float amp; float wc, ws, rc, rs; } grain_t;   /* wc, ws: the Hann window's phase as a turning pointer (rc, rs: its step), no cosine a sample */
-typedef struct { grain_t g[GRN]; float timer, scanpos, env; int gate, active, maxactive; float ratio, ratio0; unsigned int rs; filt_t fl[2]; os_t os; int core; } gvoice_t;   /* core: which of the two runs it */
+typedef struct { int on; float pos, inc; int len, age; float amp; float wc, ws, rc, rs, il; } grain_t;   /* wc, ws: the Hann window's phase as a turning pointer (rc, rs: its step), no cosine a sample; il: 1 / len */
+typedef struct { grain_t g[GRN]; float timer, scanpos, env; int gate, active, maxactive; float ratio, ratio0; unsigned int rs; filt_t fl[2]; os_t os; int core;
+                 float ovl, ovs; } gvoice_t;   /* core: which of the two runs it; ovs: 1 / sqrt(OVERLAP) for the OVERLAP ovl */
 
 typedef struct {
     int stage;                                  /* 0 off, 1 attack, 2 decay/sustain, 3 release: follows ENV1 */
@@ -1042,10 +1182,13 @@ static FMX_HOT float osc_step(voice_t *v, const patch_t *P, float fs)
         v->p2 = p2n - fl; v->q2p = q2 - fl;
     }
     o2 = bl_out(&v->b2, wv(P->wf2, q2 - floorf(q2), P->pw2));   /* one sample late, like osc 1's output */
-    s2 = sinf(TWO_PI * q2);
+    {   /* osc 2's sine and the separate FM sine only when something reads them (two sines a sample for nothing, before) */
+        int use_mod = P->am > 0.0f || P->rm > 0.0f || (beta != 0.0f && P->fmsrc);
+        s2 = (use_mod && !P->modwave) || (P->xm21 > 0.0f && !P->xsrc) ? sinf(TWO_PI * q2) : 0.0f;
+    }
     mod = P->modwave ? o2 : v->m2d;                   /* the sine, one sample late too, so it lines up with osc 1's output */
     v->m2d = s2;
-    fmv = P->fmsrc ? mod : sinf(TWO_PI * v->pm);
+    fmv = beta == 0.0f ? 0.0f : P->fmsrc ? mod : sinf(TWO_PI * v->pm);
 
     /* FM KEEP: phase modulation takes energy out of osc 1's fundamental, and at some depths all of it (with a sine modulator the
      * carrier crosses zero at FM 0.38): a deep FM on a bass note then goes hollow at once. KEEP swaps the fundamental of each
@@ -1392,7 +1535,7 @@ static FMX_HOT2 void gvoice_on(gvoice_t *v, const gsample_t *s, const gran_p *p,
     for (k = 0; k < GRN; k++) v->g[k].on = 0;
     v->ratio = v->ratio0 = exp2f((note - s->root) / 12.0f);
     v->scanpos = p->pos * (float)s->n; v->timer = 0.0f; v->gate = 1; v->env = 0.0f; v->rs = seed ? seed : 1u;
-    v->maxactive = 0;
+    v->maxactive = 0; v->ovl = 0.0f;
     wzero(v->fl, sizeof v->fl); v->fl[0].fenv = v->fl[1].fenv = 1.0f;   /* the filters start clean, their own cutoff envelopes from the top */
     wzero(&v->os, sizeof v->os);
 }
@@ -1454,31 +1597,39 @@ static FMX_HOT float gvoice_grains(gvoice_t *v, const gsample_t *s, const gran_p
             float cents = p->pitchr * grnd(v), inc = sr / FS * v->ratio * exp2f(cents / 1200.0f);
             float start = v->scanpos + p->posmod * (float)s->n + p->spray * 0.001f * sr * grnd(v);   /* POS's modulation moves where each new grain starts */
             g->on = 1; g->age = 0; g->len = (int)len; g->amp = 1.0f;
-            g->wc = 1.0f; g->ws = 0.0f; g->rc = cosf(TWO_PI / (float)(g->len > 0 ? g->len : 1)); g->rs = sinf(TWO_PI / (float)(g->len > 0 ? g->len : 1));
+            g->il = 1.0f / (float)(g->len > 0 ? g->len : 1);
+            g->wc = 1.0f; g->ws = 0.0f; g->rc = cosf(TWO_PI * g->il); g->rs = sinf(TWO_PI * g->il);
             if (rv) { g->inc = -inc; g->pos = start + inc * len; } else { g->inc = inc; g->pos = start; }
         }
         v->timer += period * (1.0f + p->jitter * 0.9f * grnd(v));
         if (v->timer < 1.0f) v->timer = 1.0f;
     }
-    for (k = 0; k < GRN; k++) {
-        grain_t *g = &v->g[k];
-        float ph, w;
-        if (!g->on) continue;
-        w = 0.5f - 0.5f * g->wc;                                    /* Hann */
-        { float c = g->wc * g->rc - g->ws * g->rs; g->ws = g->wc * g->rs + g->ws * g->rc; g->wc = c; }
-        if (p->shape > 0.0f) {                                      /* toward a trapezoid with short fades */
-            float fade = 0.5f - 0.45f * p->shape, tz;
-            ph = (float)g->age / (float)g->len;
-            tz = ph < fade ? ph / fade : (ph > 1.0f - fade ? (1.0f - ph) / fade : 1.0f);
-            tz = 0.5f - 0.5f * cosf(3.14159265f * tz);
-            w = (1.0f - p->shape) * w + p->shape * tz;
+    {
+        const float shp = p->shape, fade = 0.5f - 0.45f * shp, ifade = 1.0f / fade;   /* (SHAPE's fades: worked out once a sample, not once a grain) */
+        for (k = 0; k < GRN; k++) {
+            grain_t *g = &v->g[k];
+            float ph, w;
+            if (!g->on) continue;
+            w = 0.5f - 0.5f * g->wc;                                /* Hann */
+            { float c = g->wc * g->rc - g->ws * g->rs; g->ws = g->wc * g->rs + g->ws * g->rc; g->wc = c; }
+            if (shp > 0.0f) {                                       /* toward a trapezoid with short fades */
+                float tz, sx, z;
+                ph = (float)g->age * g->il;
+                tz = ph < fade ? ph * ifade : (ph > 1.0f - fade ? (1.0f - ph) * ifade : 1.0f);
+                /* 0.5 - 0.5 cos(pi tz) = 0.5 + 0.5 sin(pi (tz - 1/2)), the sine by its series to the 9th power (within 4e-6):
+                 * a cosine a grain and a sample was most of a dense cloud's time */
+                sx = PI_F * (tz - 0.5f); z = sx * sx;
+                tz = 0.5f + 0.5f * sx * (1.0f + z * (-1.0f / 6.0f + z * (1.0f / 120.0f + z * (-1.0f / 5040.0f + z * (1.0f / 362880.0f)))));
+                w = (1.0f - shp) * w + shp * tz;
+            }
+            out += w * gread(s, g->pos);
+            g->pos += g->inc; g->age++; na++;
+            if (g->age >= g->len) g->on = 0;
         }
-        out += w * gread(s, g->pos);
-        g->pos += g->inc; g->age++; na++;
-        if (g->age >= g->len) g->on = 0;
     }
     if (na > v->maxactive) v->maxactive = na;
-    return out * (p->gain / sqrtf(p->overlap));
+    if (p->overlap != v->ovl) { v->ovl = p->overlap; v->ovs = 1.0f / sqrtf(p->overlap); }   /* (a square root and a division a sample, before) */
+    return out * (p->gain * v->ovs);
 }
 
 /* the granular voice on its own (the engine's first prototype, and the tests): its own attack and release */
@@ -1577,6 +1728,7 @@ static const patch_t *mx_src;
  * are cleared once a block (g_mxgen). */
 static unsigned char mx_used[NMD], mx_dl[NMD];
 static int mx_dn, mx_fx;                              /* mx_fx: some slot goes to an effect */
+static int mx_lfo;                                    /* the LFOs some slot reads (bit 0 LFO 1, bit 1 LFO 2): the others only tick */
 static unsigned g_mxgen;
 static float g_mdc[2][NMD];
 static chaos_eff_t g_ce;                              /* AGE's depths for the patch: once a block too */
@@ -1584,7 +1736,7 @@ static inline FMX_HOT2 float e2z(float x) { return x != 0.0f ? exp2f(x) : 1.0f; 
 static FMX_HOT2 void mx_prepare(const patch_t *P0)
 {
     int k, j;
-    mxn = 0; mx_on = 0; mx_src = P0; mx_stale = 0; mx_dn = 0; mx_fx = 0; g_mxgen++;
+    mxn = 0; mx_on = 0; mx_src = P0; mx_stale = 0; mx_dn = 0; mx_fx = 0; mx_lfo = 0; g_mxgen++;
     wzero(mx_used, sizeof mx_used); wzero(g_mdc, sizeof g_mdc);
     chaos_eff(P0, &g_ce);
     for (k = 0; k < NMS; k++)
@@ -1599,6 +1751,7 @@ static FMX_HOT2 void mx_prepare(const patch_t *P0)
             e->a = m->amt; e->as = e->amp ? 0.0f : m->amt * MSPAN[m->dest];
             if (!e->amp && !mx_used[e->d]) { mx_used[e->d] = 1; mx_dl[mx_dn++] = e->d; }
             if (e->d >= MD_F1A) mx_fx = 1;
+            if (k == MS_LFO1) mx_lfo |= 1; else if (k == MS_LFO2) mx_lfo |= 2;
             mxn++;
         }
 }
@@ -1650,7 +1803,9 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
         e2 = env_step(&v->e2, P0->a2 * t2, P0->d2 * t2, P0->s2 + chs, P0->r2 * t2, P0->ca2, P0->cd2, P0->cr2, P0->loop2, 0);
         for (k = 0; k < 2; k++) {
             const lfo_p *l = &P0->lfo[k];
-            lv[k] = lfo_step_m(&v->l[k], l, X->lm * (mxon ? e2z(8.0f * ml[k ? MD_LFO2RATE : MD_LFO1RATE]) : 1.0f));
+            float m = X->lm * (mxon ? e2z(8.0f * ml[k ? MD_LFO2RATE : MD_LFO1RATE]) : 1.0f);
+            if (mx_lfo >> k & 1) lv[k] = lfo_step_m(&v->l[k], l, m);
+            else { lfo_tick(&v->l[k], l, m); lv[k] = 0.0f; }   /* (nothing reads it) */
         }
         pit += CE.pitch * 0.01f * X->cx;               /* AGE: cents */
 

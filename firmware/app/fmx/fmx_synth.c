@@ -80,6 +80,7 @@ static void synth_hard_reset_do(void)       /* a new sound: everything starts cl
     memset(&TP, 0, sizeof TP); TP.rs = 0x1234567u;
     FMX_FAR(chaos_reset)(&g_ch, &P);
     nheld = 0; v_lastf = 0.0f;
+    g_vlim = NV; g_lavg = 0.0f; g_calm = 0;           /* a new sound starts with every voice allowed: the limit was the last sound's */
 }
 
 static FMX_HOT2 void held_remove(int note)
@@ -220,6 +221,7 @@ static float ch_v[64][4];                   /* the chaos's cx, cy, cz and the LF
 static float vmix[2][64];                   /* each core's voices, summed */
 static int vblk_n;
 static int g_cores2;                        /* the second core is on */
+static volatile int g_core_lost;            /* it failed during play (and is held until power-off): 1 for the UI to say so */
 /* THE EFFECTS, one block late, on the second core: the voices' sum goes into a ring (fx_in) and the effects take it 64
  * samples (1.45 ms) later, so the second core works on the block before while both cores make this one. The same delay
  * on one core, so the sound does not depend on it. */
@@ -332,9 +334,12 @@ static FMX_HOT void guard_cut(void)          /* fewer voices than now sound: the
     }
 }
 static FMX_HOT void synth_render_(int32_t *out, int frames);
+/* The guard's clock is the time that passes (plat_par_cycles: TIMER4 on the FM-1, 24 MHz scaled to 360), not core 0's
+ * cycle counter: that counter is not verified on the hardware (fm1_perf.h), and were it to count faster than the clock it
+ * would read a light load as a heavy one (test 3: even INIT held at two voices). The time that passes is what the deadline is in. */
 static FMX_HOT void synth_render(int32_t *out, int frames)
 {
-    uint32_t t = FMX_FAR(plat_cycles)(), dt;
+    uint32_t t = FMX_FAR(plat_par_cycles)(), dt;
     int k, on = 0;
     g_rendering = 1;
     if (g_hold) {                                 /* the UI is rebuilding the sound: silence, nothing touched */
@@ -350,7 +355,7 @@ static FMX_HOT void synth_render(int32_t *out, int frames)
         evr = evr + 1u;
     }
     synth_render_(out, frames);
-    dt = FMX_FAR(plat_cycles)() - t;
+    dt = FMX_FAR(plat_par_cycles)() - t;
     if (!t && !dt) return;                          /* (no cycle count here: no guard) */
     g_load = (float)dt / ((float)frames * ((float)FMX_FAR(plat_cycles_hz)() / 44100.0f));
     g_lavg += 0.25f * (g_load - g_lavg);            /* (over about four renders, 25 ms: one busy render is not a trend) */
@@ -380,12 +385,12 @@ static FMX_HOT void synth_render_(int32_t *out, int frames)
 #ifdef FMX_FM1
         if (g_cores2) {
             FMX_FAR(plat_par_sync)();
-            if (FMX_FAR(plat_par_run)(core1_job, 0)) par = 1; else g_cores2 = 0;
+            if (FMX_FAR(plat_par_run)(core1_job, 0)) par = 1; else { g_cores2 = 0; g_core_lost = 1; }
         }
 #endif
         voices_run(0);
 #ifdef FMX_FM1
-        if (par && FMX_FAR(plat_par_wait)() < 0) { par = 0; g_cores2 = 0; }   /* it failed (and is off now): its work here, from now on */
+        if (par && FMX_FAR(plat_par_wait)() < 0) { par = 0; g_cores2 = 0; g_core_lost = 1; }   /* it failed (and is off now): its work here, from now on (half the voices fit) */
         if (par) FMX_FAR(plat_par_sync)();
 #endif
         if (!par) core1_job(0);

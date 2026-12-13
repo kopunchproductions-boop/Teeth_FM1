@@ -1254,7 +1254,7 @@ static void build_extra_pages(void)
 #define NMAP 64
 #define MAP_SLOT PLAT_BANK0
 typedef struct { int cc; par_t *p; int16_t pg, var, cell; } ccmap_t;
-static ccmap_t MAP[NMAP];
+static ccmap_t MAP[NMAP] FMX_RAMBSS;            /* (in the main RAM: the pool is the sound's) */
 static uint32_t map_due;
 static int learn_on, learn_pg, learn_var, learn_cell, rec_turned;
 static uint32_t learn_until;
@@ -1670,6 +1670,10 @@ void ui_frame(void)
         c2_tried = 1;
         if (plat_par_on(1) == 0) g_cores2 = 1;
         else { snprintf(ui_msg, sizeof ui_msg, "ONE CORE"); ui_msg_until = plat_ms() + 3000u; }
+    }
+    if (g_core_lost == 1) {                           /* the second core gave up while playing: half the voices fit until power-off */
+        g_core_lost = 2;
+        snprintf(ui_msg, sizeof ui_msg, "ONE CORE NOW"); ui_msg_until = plat_ms() + 6000u; hdr_info();
     }
 #endif
     ui_input_only();
