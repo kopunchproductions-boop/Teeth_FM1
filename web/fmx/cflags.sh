@@ -1,0 +1,1 @@
+FMX_CFLAGS="--target=wasm32 -nostdlib -ffreestanding -O2 -ffp-contract=off -std=gnu99 -Iweb/fmx/libc/include -Ifirmware/app -Ifirmware/app/fmx -Ifirmware/app/gui -Wno-unused-function -Wno-unused-parameter -Wno-unused-variable -Wno-unused-but-set-variable"

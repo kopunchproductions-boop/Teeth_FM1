@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Teeth · FM-1 emulator</title>
+<style>
+  :root { --bg: #121214; --panel: #1b1b1e; --edge: #2c2c31; --ink: #e8e6df; --dim: #8d8b85; --amber: #ff7a10; --key: #ecebe6; --keyb: #1c1c1f; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 13px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; display: flex; flex-direction: column; align-items: center; min-height: 100vh; }
+  header { width: 100%; max-width: 1080px; display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; padding: 14px 18px 6px; }
+  header h1 { font-size: 15px; font-weight: 650; letter-spacing: .02em; margin: 0 8px 0 0; }
+  header label { color: var(--dim); display: flex; align-items: center; gap: 6px; }
+  select, input[type=range] { accent-color: var(--amber); }
+  select { background: #222226; color: var(--ink); border: 1px solid var(--edge); border-radius: 6px; padding: 4px 6px; font: inherit; }
+  #status { color: var(--dim); margin-left: auto; min-height: 1.3em; }
+  .hbtn { background: #26262a; color: var(--ink); border: 1px solid var(--edge); border-radius: 6px; padding: 4px 9px; font: inherit; cursor: pointer; }
+  .hbtn:hover { border-color: #55555c; }
+  .meter { width: 70px; height: 8px; background: #26262a; border-radius: 4px; overflow: hidden; display: inline-block; }
+  .meter i { display: block; height: 100%; width: 0; background: #6fbf5a; transition: width .15s; }
+  #unit { margin: 6px 18px 18px; background: linear-gradient(#232327, #19191c); border: 1px solid var(--edge); border-radius: 18px; padding: 22px 26px 20px; box-shadow: 0 20px 50px #0008, inset 0 1px 0 #ffffff10; max-width: 1060px; width: calc(100% - 36px); }
+  .top { display: grid; grid-template-columns: auto 1fr; gap: 26px; align-items: start; }
+  .screenwrap { background: #08080a; padding: 10px; border-radius: 10px; box-shadow: inset 0 2px 8px #000c; }
+  canvas#screen { display: block; width: 480px; height: 480px; image-rendering: pixelated; border-radius: 3px; }
+  .knobs4 { display: grid; grid-template-columns: repeat(4, 1fr); margin-top: 12px; gap: 6px; }
+  .enc { display: flex; flex-direction: column; align-items: center; gap: 5px; user-select: none; touch-action: none; }
+  .enc .dial { width: 54px; height: 54px; border-radius: 50%; background: radial-gradient(circle at 35% 30%, #d9d9d6 0 8%, #a6a6a2 30%, #5b5b5a 70%, #3b3b3c 100%); box-shadow: 0 4px 10px #000a, inset 0 -2px 4px #0008; position: relative; cursor: ns-resize; }
+  .enc .dial::after { content: ""; position: absolute; left: 50%; top: 5px; width: 3px; height: 15px; margin-left: -1.5px; background: #fafaf5; border-radius: 2px; }
+  .enc.big .dial { width: 74px; height: 74px; }
+  .enc .nm { font-size: 11px; color: var(--dim); letter-spacing: .06em; text-transform: uppercase; }
+  .enc .fn { font-size: 11.5px; color: var(--ink); min-height: 1.3em; font-weight: 600; }
+  .side { display: flex; flex-direction: column; gap: 22px; }
+  .encs { display: flex; gap: 22px; align-items: flex-end; flex-wrap: wrap; }
+  .btns { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px 10px; }
+  .btn { background: #2a2a2e; border: 1px solid #3a3a40; color: var(--ink); border-radius: 8px; padding: 9px 4px 7px; font: 600 11px/1.15 system-ui, sans-serif; letter-spacing: .05em; cursor: pointer; text-align: center; user-select: none; box-shadow: 0 3px 0 #0009; }
+  .btn small { display: block; font-weight: 500; color: var(--dim); font-size: 10px; letter-spacing: .02em; margin-top: 3px; text-transform: none; }
+  .btn.lit { background: #3a2716; border-color: var(--amber); box-shadow: 0 0 12px #ff7a1055, 0 3px 0 #0009; }
+  .btn.down { transform: translateY(2px); box-shadow: 0 1px 0 #0009; }
+  .help { color: var(--dim); font-size: 12px; line-height: 1.55; }
+  .help b { color: var(--ink); font-weight: 600; }
+  .kbdrow { display: flex; align-items: stretch; gap: 14px; margin-top: 20px; }
+  .octs { display: flex; flex-direction: column; gap: 8px; justify-content: center; }
+  .keys { position: relative; height: 130px; flex: 1; user-select: none; touch-action: none; }
+  .key { position: absolute; top: 0; border-radius: 0 0 6px 6px; cursor: pointer; }
+  .key.w { height: 130px; background: var(--key); border: 1px solid #9a9993; z-index: 1; }
+  .key.b { height: 80px; background: var(--keyb); border: 1px solid #000; z-index: 2; }
+  .key.down.w, .key.lit.w { background: #ffd3ad; }
+  .key.down.b, .key.lit.b { background: #a1561e; }
+  .key span { position: absolute; bottom: 6px; left: 0; right: 0; text-align: center; font-size: 10px; color: #77756f; }
+  .key.b span { color: #8d8b85; }
+  @media (max-width: 980px) { .top { grid-template-columns: 1fr; } canvas#screen { width: 360px; height: 360px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Teeth · FM-1 emulator</h1>
+  <label>Sound <select id="preset"></select></label>
+  <label>Volume <input id="vol" type="range" min="0" max="100" value="70"></label>
+  <label>MIDI in <select id="midiin"><option value="">none</option></select></label>
+  <label title="How much of the time real-time audio takes to render here (the browser's main thread)">Audio load <span class="meter"><i id="load"></i></span> <span id="loadtxt"></span></label>
+  <button id="exp" class="hbtn" title="Your saved sounds (U01-U48) and MIDI settings into a file">Export sounds</button>
+  <button id="imp" class="hbtn" title="Sounds from a file exported here: they replace the slots they were in">Import</button>
+  <input id="impfile" type="file" accept=".json,.fmx" hidden>
+  <span id="status">Click or press a key to start the sound.</span>
+</header>
+<div id="unit">
+  <div class="top">
+    <div>
+      <div class="screenwrap"><canvas id="screen" width="240" height="240" aria-label="The FM-1's screen"></canvas></div>
+      <div class="knobs4" id="knobs4"></div>
+    </div>
+    <div class="side">
+      <div class="encs" id="encs"></div>
+      <div class="btns" id="btns"></div>
+      <div class="help">
+        <b>Knobs and encoders:</b> drag up and down, or use the mouse wheel. <b>SELECT</b> turns the pages, <b>ALGO</b> switches between a page's two rows of controls (every page starts on row 1), <b>PRESET</b> changes the sound.
+        A section's button pressed again goes to its next page.<br>
+        <b>SAVE</b> opens the save page (slot, cursor, letter); SAVE again stores the sound, HOME leaves. Saved sounds stay in this browser; <b>Export sounds</b> makes a file of them.
+        On GLOBAL → MIDI: channel, program change, and a CC that picks the sound (its value is the number in the list).
+        <b>CC learn:</b> hold REC (or Shift, or R) and turn a knob, then move a CC on your controller; REC alone while it waits takes the control's CC away. GLOBAL → CC MAP lists them.<br>
+        <b>Computer keyboard:</b> A S D F G H J K L ; ' play from C, W E T Y U O P the black keys; Z and X octave; ← → pages; ↑ ↓ sounds; space PLAY (the test pattern).
+      </div>
+    </div>
+  </div>
+  <div class="kbdrow">
+    <div class="octs" id="octs"></div>
+    <div class="keys" id="keys"></div>
+  </div>
+</div>
+<script>
+"use strict";
+const WASM_B64 = "__FMX_WASM__";
+const $ = id => document.getElementById(id);
+let fx = null;
+const cstr = p => { const b = new Uint8Array(fx.memory.buffer, p); let s = ""; for (let i = 0; b[i]; i++) s += String.fromCharCode(b[i]); return s; };
+
+/* ---------------------------------------------------------------- panel */
+const BTN = ["OCT-", "OCT+", "FX", "SCL", "ENV", "LFO", "EDIT", "GLO", "HOME", "SAVE", "ARP", "SEQ", "PLAY", "REC"];
+const BTN_FN = { FX: "effects", SCL: "filters", ENV: "envelopes", LFO: "LFOs", EDIT: "oscillators", GLO: "global", HOME: "first page", SAVE: "save sound", ARP: "matrix", SEQ: "all off", PLAY: "pattern", REC: "learn CC" };
+const ROWS = ["FX", "SCL", "ENV", "LFO", "EDIT", "GLO", "HOME", "SAVE", "ARP", "SEQ", "PLAY", "REC"];
+const ENC = { SELECT: 0, ALGO: 1, K1: 2, K2: 3, K3: 4, K4: 5, PRESET: 6 };
+let held_btn = 0, kb_keys = 0, held_keys = 0;
+let lastBtn = 0, lastKeys = 0, latchB = 0, latchK = 0, latchMsB = 0, latchMsK = 0;
+const btnEls = {};
+function mkBtn(name, parent) {
+  const b = document.createElement("div");
+  b.className = "btn"; b.innerHTML = name + (BTN_FN[name] !== undefined ? `<small>${BTN_FN[name] || "&nbsp;"}</small>` : "");
+  const i = BTN.indexOf(name);
+  const up = () => { held_btn &= ~(1 << i); b.classList.remove("down"); };
+  b.addEventListener("pointerdown", e => { e.preventDefault(); held_btn |= 1 << i; latchB |= 1 << i; latchMsB = 0; b.classList.add("down"); b.setPointerCapture(e.pointerId); });
+  b.addEventListener("pointerup", up); b.addEventListener("pointercancel", up);
+  btnEls[name] = b; parent.appendChild(b);
+}
+ROWS.forEach(n => mkBtn(n, $("btns")));
+mkBtn("OCT+", $("octs")); mkBtn("OCT-", $("octs"));
+
+const encFn = [];
+function mkEnc(role, name, parent, big) {
+  const w = document.createElement("div"); w.className = "enc" + (big ? " big" : "");
+  w.innerHTML = `<div class="dial"></div><div class="nm">${name}</div><div class="fn"></div>`;
+  const dial = w.firstChild; let ang = 0, acc = 0, y0 = null;
+  const turn = d => { if (!d || !fx) return; fx.rv_enc(role, d); ang += d * 9; dial.style.transform = `rotate(${ang}deg)`; };
+  dial.addEventListener("pointerdown", e => { e.preventDefault(); y0 = e.clientY; acc = 0; dial.setPointerCapture(e.pointerId); });
+  dial.addEventListener("pointermove", e => { if (y0 === null) return; acc += (y0 - e.clientY) / 5; y0 = e.clientY; const d = Math.trunc(acc); if (d) { acc -= d; turn(d); } });
+  const end = () => { y0 = null; }; dial.addEventListener("pointerup", end); dial.addEventListener("pointercancel", end);
+  let wacc = 0;
+  w.addEventListener("wheel", e => { e.preventDefault(); wacc += -e.deltaY / (e.deltaMode ? 1 : 40); const d = Math.trunc(wacc); if (d) { wacc -= d; turn(d); } }, { passive: false });
+  encFn[role] = w.querySelector(".fn");
+  parent.appendChild(w);
+  return turn;
+}
+const turnEnc = [];
+turnEnc[ENC.SELECT] = mkEnc(ENC.SELECT, "Select", $("encs"), true);
+turnEnc[ENC.ALGO] = mkEnc(ENC.ALGO, "Algo", $("encs"), false);
+turnEnc[ENC.PRESET] = mkEnc(ENC.PRESET, "Preset", $("encs"), false);
+for (let k = 0; k < 4; k++) turnEnc[ENC.K1 + k] = mkEnc(ENC.K1 + k, "Knob " + (k + 1), $("knobs4"), false);
+encFn[ENC.SELECT].textContent = "page"; encFn[ENC.ALGO].textContent = "row 1 / 2";
+
+/* 27 keys, F3 .. G5 */
+const keyEls = [];
+(function () {
+  const isBlack = k => [1, 3, 6, 8, 10].includes((k + 5) % 12);
+  const whites = []; for (let k = 0; k < 27; k++) if (!isBlack(k)) whites.push(k);
+  const W = 100 / whites.length, names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+  for (let k = 0; k < 27; k++) {
+    const el = document.createElement("div"), b = isBlack(k);
+    el.className = "key " + (b ? "b" : "w");
+    const wi = b ? whites.indexOf(k - 1) : whites.indexOf(k);
+    el.style.left = (b ? (wi + 1) * W - W * 0.3 : wi * W) + "%";
+    el.style.width = (b ? W * 0.6 : W) + "%";
+    const nn = (k + 5) % 12, oct = 3 + Math.floor((k + 5) / 12);
+    if (!b) el.innerHTML = `<span>${names[nn]}${nn === 0 ? oct : ""}</span>`;
+    const dn = e => { e.preventDefault(); held_keys |= 1 << k; latchK |= 1 << k; latchMsK = 0; el.setPointerCapture(e.pointerId); };
+    const up = () => { held_keys &= ~(1 << k); };
+    el.addEventListener("pointerdown", dn); el.addEventListener("pointerup", up); el.addEventListener("pointercancel", up);
+    keyEls[k] = el; $("keys").appendChild(el);
+  }
+})();
+
+/* the computer keyboard */
+const KMAP = { a: 7, w: 8, s: 9, e: 10, d: 11, f: 12, t: 13, g: 14, y: 15, h: 16, u: 17, j: 18, k: 19, o: 20, l: 21, p: 22, ";": 23, "'": 24 };
+const BMAP = { z: "OCT-", x: "OCT+", " ": "PLAY", r: "REC", shift: "REC" };
+addEventListener("keydown", e => {
+  if (e.target.tagName === "SELECT" || e.metaKey || e.ctrlKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k in KMAP) { if (!e.repeat) { latchMsK = 0; latchK |= 1 << KMAP[k]; } kb_keys |= 1 << KMAP[k]; e.preventDefault(); }
+  else if (k in BMAP) { if (!e.repeat) { latchMsB = 0; latchB |= 1 << BTN.indexOf(BMAP[k]); } held_btn |= 1 << BTN.indexOf(BMAP[k]); e.preventDefault(); }
+  else if (e.key === "ArrowRight") { turnEnc[ENC.SELECT](1); e.preventDefault(); }
+  else if (e.key === "ArrowLeft") { turnEnc[ENC.SELECT](-1); e.preventDefault(); }
+  else if (e.key === "ArrowDown") { turnEnc[ENC.PRESET](1); e.preventDefault(); }
+  else if (e.key === "ArrowUp") { turnEnc[ENC.PRESET](-1); e.preventDefault(); }
+});
+addEventListener("keyup", e => {
+  const k = e.key.toLowerCase();
+  if (k in KMAP) kb_keys &= ~(1 << KMAP[k]);
+  if (k in BMAP) held_btn &= ~(1 << BTN.indexOf(BMAP[k]));
+});
+addEventListener("blur", () => { kb_keys = 0; held_btn = 0; });
+
+/* ---------------------------------------------------------------- running */
+const FIFO = 1 << 16, MASK = FIFO - 1, fl = new Float32Array(FIFO), fr = new Float32Array(FIFO);
+let wpos = 0, rpos = 0, ctx = null, node = null, gain = null, ratio = 1, renderMs = 0, renderAudio = 0;
+/* a press shorter than the device's 16 ms interface frame (a quick click, or one that falls between two audio
+ * callbacks) still counts: what went down stays down for at least 40 ms of the emulated time */
+function run(ms) {
+  const hb = held_btn, hk = held_keys | kb_keys;
+  latchB |= hb & ~lastBtn; latchK |= hk & ~lastKeys; lastBtn = hb; lastKeys = hk;
+  fx.rv_set_buttons(hb | latchB); fx.rv_set_keys(hk | latchK);
+  latchMsB += ms; latchMsK += ms;
+  if (latchB && latchMsB >= 40) { latchB = 0; latchMsB = 0; }
+  if (latchK && latchMsK >= 40) { latchK = 0; latchMsK = 0; }
+  const t0 = performance.now();
+  const n = fx.rv_run(ms), a = new Float32Array(fx.memory.buffer, fx.rv_audio(), n * 2);
+  renderMs += performance.now() - t0; renderAudio += n / 44.1;
+  for (let i = 0; i < n; i++, wpos++) { fl[wpos & MASK] = a[2 * i]; fr[wpos & MASK] = a[2 * i + 1]; }
+}
+function onAudio(e) {
+  const L = e.outputBuffer.getChannelData(0), R = e.outputBuffer.getChannelData(1), N = L.length;
+  const need = Math.ceil(N * ratio) + 2;
+  while (wpos - rpos < need) run(4);
+  if (wpos - rpos > need + 8000) rpos = wpos - need;
+  for (let i = 0; i < N; i++) {
+    const i0 = Math.floor(rpos), f = rpos - i0, j0 = i0 & MASK, j1 = (i0 + 1) & MASK;
+    let l = fl[j0] + (fl[j1] - fl[j0]) * f, r = fr[j0] + (fr[j1] - fr[j0]) * f;
+    if (!Number.isFinite(l)) l = 0; if (!Number.isFinite(r)) r = 0;
+    L[i] = l > 0.98 ? 0.98 : l < -0.98 ? -0.98 : l; R[i] = r > 0.98 ? 0.98 : r < -0.98 ? -0.98 : r;
+    rpos += ratio;
+  }
+}
+function soundStart() {
+  if (!fx) return;
+  if (!ctx) {
+    ctx = new AudioContext();
+    ratio = 44100 / ctx.sampleRate;
+    const lim = ctx.createDynamicsCompressor();
+    lim.threshold.value = -1; lim.knee.value = 0; lim.ratio.value = 20; lim.attack.value = 0.001; lim.release.value = 0.1;
+    lim.connect(ctx.destination);
+    gain = ctx.createGain(); gain.gain.value = $("vol").value / 100; gain.connect(lim);
+    node = ctx.createScriptProcessor(2048, 0, 2); node.onaudioprocess = onAudio; node.connect(gain);
+    rpos = wpos;
+    setStatus("Sound on.");
+  }
+  if (ctx.state !== "running") ctx.resume().catch(() => {});
+}
+for (const ev of ["pointerdown", "keydown"]) addEventListener(ev, soundStart, { capture: true });
+$("vol").addEventListener("input", e => { if (gain) gain.gain.value = e.target.value / 100; });
+function setStatus(s) { $("status").textContent = s; }
+
+/* the screen, the lights, the names beside the knobs */
+const g = $("screen").getContext("2d"), img = g.createImageData(240, 240), px = new Uint32Array(img.data.buffer);
+let lastT = 0, frameN = 0, lastPreset = -1;
+function frame(t) {
+  if (!(ctx && ctx.state === "running")) { const ms = lastT ? Math.min(100, Math.round(t - lastT)) : 16; if (ms > 0) { run(ms); rpos = wpos; } }
+  lastT = t;
+  const fb = new Uint16Array(fx.memory.buffer, fx.rv_fb(), 57600);
+  for (let i = 0; i < 57600; i++) {
+    const p = fb[i], r = (p >> 11) & 31, gg = (p >> 5) & 63, bb = p & 31;
+    px[i] = 0xff000000 | (((bb << 3) | (bb >> 2)) << 16) | (((gg << 2) | (gg >> 4)) << 8) | ((r << 3) | (r >> 2));
+  }
+  g.putImageData(img, 0, 0);
+  const lb = fx.rv_leds_buttons(), lk = fx.rv_leds_keys(), hk = held_keys | kb_keys;
+  BTN.forEach((n, i) => { const b = btnEls[n]; if (b) { b.classList.toggle("lit", !!(lb & (1 << i))); b.classList.toggle("down", !!(held_btn & (1 << i))); } });
+  for (let k = 0; k < 27; k++) { keyEls[k].classList.toggle("down", !!(hk & (1 << k))); }
+  if ((frameN++ & 7) === 0) {
+    for (let k = 0; k < 4; k++) encFn[ENC.K1 + k].textContent = cstr(fx.web_cell_name(k));
+    storeSync();
+    const p = fx.web_preset();
+    if (p !== lastPreset) { lastPreset = p; $("preset").value = p; encFn[ENC.PRESET].textContent = cstr(fx.web_preset_name(p)); }
+    if (renderAudio > 300) {
+      const load = 100 * renderMs / renderAudio;
+      $("load").style.width = Math.min(100, load) + "%"; $("load").style.background = load > 70 ? "#e0533a" : load > 45 ? "#e0b23a" : "#6fbf5a";
+      $("loadtxt").textContent = load.toFixed(0) + " %";
+      renderMs = renderAudio = 0;
+    }
+  }
+  requestAnimationFrame(frame);
+}
+
+/* MIDI in */
+let midiIn = null;
+async function midiSetup() {
+  if (!navigator.requestMIDIAccess) { $("midiin").disabled = true; $("midiin").title = "This browser has no Web MIDI"; return; }
+  try {
+    const acc = await navigator.requestMIDIAccess();
+    const fill = () => {
+      const sel = $("midiin"), v = sel.value;
+      sel.innerHTML = '<option value="">none</option>';
+      acc.inputs.forEach(i => { const o = document.createElement("option"); o.value = i.id; o.textContent = i.name; sel.appendChild(o); });
+      sel.value = v;
+    };
+    fill(); acc.onstatechange = fill;
+    $("midiin").addEventListener("change", e => {
+      if (midiIn) midiIn.onmidimessage = null;
+      midiIn = acc.inputs.get(e.target.value) || null;
+      if (midiIn) { midiIn.onmidimessage = m => { const d = m.data; if (d.length >= 2 && d[0] < 0xf0) fx.web_midi(d[0], d[1], d.length > 2 ? d[2] : 0); }; setStatus("MIDI from " + midiIn.name); }
+    });
+  } catch (e) { $("midiin").disabled = true; $("midiin").title = "MIDI access was not allowed"; }
+}
+
+/* the sound list: program number, name (factory, then the user sounds that exist) */
+function presetList() {
+  const sel = $("preset"), nf = fx.web_preset_factory();
+  sel.innerHTML = "";
+  for (let i = 0; i < fx.web_preset_count(); i++) {
+    const nm = cstr(fx.web_preset_name(i)); if (!nm) continue;
+    const o = document.createElement("option"); o.value = i;
+    o.textContent = `${i}  ${i >= nf ? "U" + String(i - nf + 1).padStart(2, "0") + "  " : ""}${nm}`;
+    sel.appendChild(o);
+  }
+  sel.value = fx.web_preset();
+}
+
+/* the FM-1's flash, kept in the browser: the user sounds and the MIDI settings */
+const KEY = "fmx1.slot.", KEYP = "fmx1.prefs";
+const b64 = u8 => { let s = ""; for (let i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192)); return btoa(s); };
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+function slotSet(o, bytes) { const n = Math.min(bytes.length, fx.rv_store_max()); new Uint8Array(fx.memory.buffer, fx.rv_store(o), n).set(bytes.subarray(0, n)); fx.rv_store_set_len(o, n); }
+function prefsSet(bytes) { new Uint8Array(fx.memory.buffer, fx.rv_prefs(), bytes.length).set(bytes); fx.rv_prefs_set_len(bytes.length); }
+function storeLoad() {
+  try {
+    for (let o = 0; o < fx.rv_store_slots(); o++) { const s = localStorage.getItem(KEY + o); if (s) slotSet(o, unb64(s)); }
+    const p = localStorage.getItem(KEYP); if (p) prefsSet(unb64(p));
+  } catch (e) { setStatus("This browser keeps nothing: saved sounds last until the page closes."); }
+}
+function storeDump() {
+  const slots = {};
+  for (let o = 0; o < fx.rv_store_slots(); o++) { const n = fx.rv_store_len(o); if (n >= 0) slots[o] = b64(new Uint8Array(fx.memory.buffer, fx.rv_store(o), n)); }
+  const pn = fx.rv_prefs_len();
+  return { slots, prefs: pn >= 0 ? b64(new Uint8Array(fx.memory.buffer, fx.rv_prefs(), pn)) : null };
+}
+let storeSeen = 0, prefsSeen = "";
+function storeSync() {
+  const w = fx.rv_store_writes(), d = (w !== storeSeen) ? storeDump() : null;
+  try {
+    if (d) {
+      for (let o = 0; o < fx.rv_store_slots(); o++) { if (d.slots[o]) localStorage.setItem(KEY + o, d.slots[o]); else localStorage.removeItem(KEY + o); }
+      storeSeen = w; presetList();
+    }
+    const pn = fx.rv_prefs_len(), p = pn >= 0 ? b64(new Uint8Array(fx.memory.buffer, fx.rv_prefs(), pn)) : "";
+    if (p !== prefsSeen) { if (p) localStorage.setItem(KEYP, p); prefsSeen = p; }
+  } catch (e) { /* storage refused or full */ }
+}
+$("exp").addEventListener("click", () => {
+  const d = storeDump(), n = Object.keys(d.slots).length;
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([JSON.stringify({ fmx: 1, ...d })], { type: "application/json" }));
+  a.download = `teeth-sounds-${new Date().toISOString().slice(0, 10)}.json`; a.click();
+  setStatus(n ? `${n} sound${n > 1 ? "s" : ""} exported.` : "No saved sounds yet: the file only has the MIDI settings.");
+});
+$("imp").addEventListener("click", () => $("impfile").click());
+$("impfile").addEventListener("change", async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    const d = JSON.parse(await f.text()); if (d.fmx !== 1) throw new Error("not a sounds file");
+    let n = 0; for (const o in d.slots) { slotSet(+o, unb64(d.slots[o])); n++; }
+    if (d.prefs) prefsSet(unb64(d.prefs));
+    fx.rv_boot();                                   /* (as the FM-1 after a transfer: it reads its flash again) */
+    storeSeen = -1; storeSync(); setStatus(`${n} sound${n === 1 ? "" : "s"} imported.`);
+  } catch (err) { setStatus("Import: " + err.message); }
+  e.target.value = "";
+});
+
+(async function boot() {
+  const bytes = Uint8Array.from(atob(WASM_B64), c => c.charCodeAt(0));
+  fx = (await WebAssembly.instantiate(bytes, {})).instance.exports;
+  storeLoad();
+  fx.rv_boot();
+  storeSeen = fx.rv_store_writes(); prefsSeen = "";
+  presetList();
+  $("preset").addEventListener("change", e => { fx.web_preset_load(+e.target.value); e.target.blur(); });
+  midiSetup();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
