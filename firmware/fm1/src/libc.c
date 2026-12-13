@@ -2,18 +2,31 @@
  * Copyright (C) 2026 Leo Kuroshita (@kurogedelic), Hügelton Instruments */
 /* The few libc routines the compiler may call implicitly (struct copies,
  * zeroing). Freestanding: no other libc. */
-void *memset(void *d, int c, unsigned n)
+void *memset(void *d, int c, unsigned n)   /* Teeth: four bytes a step when aligned (the DSP zeroes state every sample) */
 {
     unsigned char *p = d;
+    if (!(((unsigned)p) & 3u) && n >= 8u) {
+        unsigned w = (unsigned char)c * 0x01010101u, *q = (unsigned *)(void *)p;
+        for (; n >= 16u; n -= 16u, q += 4) { q[0] = w; q[1] = w; q[2] = w; q[3] = w; }
+        for (; n >= 4u; n -= 4u) *q++ = w;
+        p = (unsigned char *)q;
+    }
     while (n--)
         *p++ = (unsigned char)c;
     return d;
 }
 
-void *memcpy(void *d, const void *s, unsigned n)
+void *memcpy(void *d, const void *s, unsigned n)   /* Teeth: four bytes a step when both are aligned */
 {
     unsigned char *p = d;
     const unsigned char *q = s;
+    if (!((((unsigned)p) | ((unsigned)q)) & 3u) && n >= 8u) {
+        unsigned *pw = (unsigned *)(void *)p;
+        const unsigned *qw = (const unsigned *)(const void *)q;
+        for (; n >= 16u; n -= 16u, pw += 4, qw += 4) { unsigned a = qw[0], b = qw[1], c = qw[2], e = qw[3]; pw[0] = a; pw[1] = b; pw[2] = c; pw[3] = e; }
+        for (; n >= 4u; n -= 4u) *pw++ = *qw++;
+        p = (unsigned char *)pw; q = (const unsigned char *)qw;
+    }
     while (n--)
         *p++ = *q++;
     return d;

@@ -10,6 +10,7 @@
 #include "include/stdio.h"
 
 /* ------------------------------------------------------------- memory --- */
+#ifndef FMX_NO_MEMFN                                /* (the FM-1's platform has its own: firmware/fm1/src/libc.c) */
 void *memset(void *d, int c, unsigned long n)
 {
     uint8_t *p = d;
@@ -42,12 +43,19 @@ int memcmp(const void *a, const void *b, unsigned long n)
     for (; n; n--, p++, q++) if (*p != *q) return *p - *q;
     return 0;
 }
+#endif
 
 /* The heap: the end of the static data, grown a page at a time. Blocks carry their size; a freed block goes on
  * a list and is taken again by the next request it fits (the effects take a new state when their type changes,
  * always one of a handful of sizes). */
+#ifdef FMX_ARENA                                     /* the FM-1: a fixed arena (in the RAM pool) */
+static uint8_t fmx_arena[FMX_ARENA] __attribute__((aligned(16)));
+static uintptr_t heap_top;
+size_t fmx_arena_used(void) { return heap_top ? heap_top - (uintptr_t)fmx_arena : 0; }
+#else
 extern unsigned char __heap_base;
 static uintptr_t heap_top;
+#endif
 typedef struct blk { size_t size; struct blk *next; } blk_t;
 static blk_t *free_list;
 #define HDR 16u
@@ -57,10 +65,17 @@ void *malloc(size_t n)
     size_t need = (n + 15u) & ~(size_t)15u;
     for (pp = &free_list; *pp; pp = &(*pp)->next)
         if ((*pp)->size >= need && (*pp)->size <= need * 2u + 64u) { b = *pp; *pp = b->next; return (uint8_t *)b + HDR; }
+#ifdef FMX_ARENA
+    if (!heap_top) heap_top = (uintptr_t)fmx_arena;
+    {
+        uintptr_t end = heap_top + HDR + need;
+        if (end > (uintptr_t)fmx_arena + FMX_ARENA) return 0;
+#else
     if (!heap_top) heap_top = ((uintptr_t)&__heap_base + 15u) & ~(uintptr_t)15u;
     {
         uintptr_t end = heap_top + HDR + need, have = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
         if (end > have && __builtin_wasm_memory_grow(0, (end - have + 65535u) / 65536u) == (size_t)-1) return 0;
+#endif
         b = (blk_t *)heap_top; b->size = need; heap_top = end;
         return (uint8_t *)b + HDR;
     }
@@ -204,6 +219,7 @@ int vsnprintf(char *buf, size_t size, const char *f, va_list ap)
             n = fmt_u(b, v, *f == 'u' ? 10 : 16, *f == 'X');
             break;
         }
+#ifndef FMX_NO_DOUBLE                               /* (the FM-1's FPU is single precision: no %f there, see fmtf) */
         case 'f': case 'F': case 'g': case 'G': case 'e': {
             double v = va_arg(ap, double);
             if (v < 0) { neg = 1; v = -v; }
@@ -217,6 +233,7 @@ int vsnprintf(char *buf, size_t size, const char *f, va_list ap)
             } else n = fmt_f(b, v, prec < 0 ? 6 : prec);
             break;
         }
+#endif
         case 'c': b[0] = (char)va_arg(ap, int); n = 1; break;
         case 's': s = va_arg(ap, const char *); if (!s) s = "(null)"; n = (int)strlen(s); if (prec >= 0 && n > prec) n = prec; break;
         case 'p': n = fmt_u(b, (uintptr_t)va_arg(ap, void *), 16, 0); break;

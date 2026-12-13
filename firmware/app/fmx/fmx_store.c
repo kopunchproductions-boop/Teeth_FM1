@@ -17,7 +17,7 @@
 
 #define NUSER 48                        /* user sounds U01..U48: project slots 1..48 */
 #define NAME_LEN 12
-#define STORE_MAX (16u * 1024u)
+#define STORE_MAX (12u * 1024u)                /* a sound is about 8.5 KB of text */
 
 static char user_name[NUSER][NAME_LEN + 1];
 static uint8_t user_used[NUSER];
@@ -40,7 +40,7 @@ static int sound_encode(const char *name, char *b, int max)
     n = put_s(b, n, max, "FMX 1\nname=");
     n = put_s(b, n, max, name);
     n = put_s(b, n, max, "\nsample=");
-    n = put_i(b, n, max, P.gsmp == &smp_pad);
+    n = put_i(b, n, max, smp_index(P.gsmp));
     n = put_s(b, n, max, "\nbpm=");
     { union { float f; uint32_t u; } v = {g_bpm}; n = put_u(b, n, max, v.u, 1); }
     for (k = 0; k < FMX_NFIELDS; k++) {
@@ -74,7 +74,7 @@ static int sound_decode(const char *b, int len, char *name)
         for (eq = ln; eq < le && *eq != '='; eq++) ;
         if (eq >= le) continue;
         if (key_is("name", ln, eq)) { int i = 0; const char *s; for (s = eq + 1; s < le && i < NAME_LEN; s++) name[i++] = *s; name[i] = 0; continue; }
-        if (key_is("sample", ln, eq)) { P.gsmp = get_int(eq + 1, le) ? &smp_pad : &smp_voice; continue; }
+        if (key_is("sample", ln, eq)) { int k = get_int(eq + 1, le); P.gsmp = &SMPS[k < 0 || k >= FMX_NSMP ? 0 : k]; continue; }
         if (key_is("bpm", ln, eq)) { union { uint32_t u; float f; } v = {get_hex(eq + 1, le)}; if (v.f >= 20.0f && v.f <= 300.0f) g_bpm = v.f; continue; }
         {
             int k, i;

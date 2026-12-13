@@ -36,8 +36,11 @@ struct par {
     uint8_t uionly;                       /* moves what the screen shows, not the sound (no "edited" mark) */
 };
 
-#define POOL_N 480
-static par_t pool[POOL_N];
+#define POOL_N 336                              /* 309 in use */
+#ifndef FMX_RAMBSS
+#define FMX_RAMBSS
+#endif
+static par_t pool[POOL_N] FMX_RAMBSS;            /* (on the FM-1 in the main RAM: the pool is the sound's) */
 static int npool;
 static par_t *np(const char *name, int kind) { par_t *p = &pool[npool < POOL_N - 1 ? npool++ : npool]; memset(p, 0, sizeof *p); p->name = name; p->kind = (uint8_t)kind; return p; }
 static par_t *pF(const char *nm, float *v, float lo, float hi, int kind, int unit) { par_t *p = np(nm, kind); p->f = v; p->lo = lo; p->hi = hi; p->unit = (uint8_t)unit; p->bi = lo < 0.0f && hi > 0.0f; return p; }
@@ -62,7 +65,13 @@ static void par_set_pos(const par_t *p, int k)
     if (p->seti) p->seti(p, k);
     else *p->i = p->map ? p->map[k] : k;
 }
-static float par_get(const par_t *p) { return p->getf ? p->getf(p) : p->f ? *p->f : (float)*p->i; }
+static float par_get(const par_t *p)                 /* (an enum with its own selector has no pointer to read: on the FM-1 a NULL read faults) */
+{
+    if (p->getf) return p->getf(p);
+    if (p->f) return *p->f;
+    if (p->geti) return (float)p->geti(p);
+    return p->i ? (float)*p->i : 0.0f;
+}
 static void par_put(const par_t *p, float v)
 {
     if (v < p->lo) v = p->lo;
@@ -106,6 +115,38 @@ static void par_turn(const par_t *p, int d)
     }
 }
 
+/* one float into text: fmt holds literal text and one %f with an optional + and .N (and %%). Worked in float and
+ * integers only: on the FM-1 the FPU is single precision, and printf's %f takes a double */
+static void fmtf(char *b, size_t n, const char *fmt, float v)
+{
+    size_t o = 0;
+    for (; *fmt && o + 1 < n; fmt++) {
+        int plus = 0, prec = 6;
+        if (*fmt != '%') { b[o++] = *fmt; continue; }
+        fmt++;
+        if (*fmt == '%') { b[o++] = '%'; continue; }
+        if (*fmt == '+') { plus = 1; fmt++; }
+        if (*fmt == '.') { fmt++; prec = 0; while (*fmt >= '0' && *fmt <= '9') prec = prec * 10 + (*fmt++ - '0'); }
+        if (prec > 4) prec = 4;
+        {
+            static const int P10[5] = {1, 10, 100, 1000, 10000};
+            char t[16];
+            int k = 0, neg = v < 0.0f, d;
+            float a = neg ? -v : v;
+            uint32_t q;
+            if (a > 4.0e5f) a = 4.0e5f;
+            q = (uint32_t)lrintf(a * (float)P10[prec]);
+            if (q == 0) neg = 0;
+            for (d = 0; d < prec; d++) { t[k++] = (char)('0' + q % 10u); q /= 10u; }
+            if (prec) t[k++] = '.';
+            do { t[k++] = (char)('0' + q % 10u); q /= 10u; } while (q);
+            if (neg) t[k++] = '-'; else if (plus) t[k++] = '+';
+            while (k && o + 1 < n) b[o++] = t[--k];
+        }
+        /* (fmt now points at the f) */
+    }
+    if (n) b[o < n ? o : n - 1] = 0;
+}
 static int par_bool(const par_t *p) { return p->geti ? p->geti(p) : *p->i != 0; }
 static void par_text(const par_t *p, char *b, int n)
 {
@@ -115,19 +156,19 @@ static void par_text(const par_t *p, char *b, int n)
     if (p->kind == PK_BOOL) { snprintf(b, (size_t)n, "%s", par_bool(p) ? "ON" : "OFF"); return; }
     v = par_get(p);
     switch (p->unit) {
-    case U_HZ: if (v < 1.0f) snprintf(b, (size_t)n, "%.2f Hz", v); else if (v < 100.0f) snprintf(b, (size_t)n, "%.1f Hz", v); else if (v < 1000.0f) snprintf(b, (size_t)n, "%.0f Hz", v); else snprintf(b, (size_t)n, "%.2f kHz", v / 1000.0f); break;
-    case U_S: if (v < 0.01f) snprintf(b, (size_t)n, "%.1f ms", v * 1000.0f); else if (v < 1.0f) snprintf(b, (size_t)n, "%.0f ms", v * 1000.0f); else snprintf(b, (size_t)n, "%.2f s", v); break;
-    case U_MS: snprintf(b, (size_t)n, v < 10.0f ? "%.1f ms" : "%.0f ms", v); break;
-    case U_PCT: snprintf(b, (size_t)n, "%.0f %%", v * 100.0f); break;
-    case U_ST: snprintf(b, (size_t)n, "%+.0f st", v); break;
-    case U_CT: snprintf(b, (size_t)n, p->bi ? "%+.0f ct" : "%.0f ct", v); break;
-    case U_DB: snprintf(b, (size_t)n, "%+.1f dB", v); break;
-    case U_X: snprintf(b, (size_t)n, "x%.2f", v); break;
-    case U_OCT: snprintf(b, (size_t)n, "%+.2f oct", v); break;
-    case U_CYC: snprintf(b, (size_t)n, "%.2f", v); break;
-    case U_BPM: snprintf(b, (size_t)n, "%.0f BPM", v); break;
-    case U_PLAIN: snprintf(b, (size_t)n, "%.0f", v); break;
-    default: snprintf(b, (size_t)n, p->bi ? "%+.2f" : "%.2f", v); break;
+    case U_HZ: if (v < 1.0f) fmtf(b, (size_t)n, "%.2f Hz", v); else if (v < 100.0f) fmtf(b, (size_t)n, "%.1f Hz", v); else if (v < 1000.0f) fmtf(b, (size_t)n, "%.0f Hz", v); else fmtf(b, (size_t)n, "%.2f kHz", v / 1000.0f); break;
+    case U_S: if (v < 0.01f) fmtf(b, (size_t)n, "%.1f ms", v * 1000.0f); else if (v < 1.0f) fmtf(b, (size_t)n, "%.0f ms", v * 1000.0f); else fmtf(b, (size_t)n, "%.2f s", v); break;
+    case U_MS: fmtf(b, (size_t)n, v < 10.0f ? "%.1f ms" : "%.0f ms", v); break;
+    case U_PCT: fmtf(b, (size_t)n, "%.0f %%", v * 100.0f); break;
+    case U_ST: fmtf(b, (size_t)n, "%+.0f st", v); break;
+    case U_CT: fmtf(b, (size_t)n, p->bi ? "%+.0f ct" : "%.0f ct", v); break;
+    case U_DB: fmtf(b, (size_t)n, "%+.1f dB", v); break;
+    case U_X: fmtf(b, (size_t)n, "x%.2f", v); break;
+    case U_OCT: fmtf(b, (size_t)n, "%+.2f oct", v); break;
+    case U_CYC: fmtf(b, (size_t)n, "%.2f", v); break;
+    case U_BPM: fmtf(b, (size_t)n, "%.0f BPM", v); break;
+    case U_PLAIN: fmtf(b, (size_t)n, "%.0f", v); break;
+    default: fmtf(b, (size_t)n, p->bi ? "%+.2f" : "%.2f", v); break;
     }
 }
 
@@ -158,14 +199,35 @@ static const char *const N_LFOW[] = {"SINE", "TRI", "SQUARE", "SAW", "IMPULSE", 
 static const char *const N_FX[] = {"OFF", "CHORUS", "DELAY", "REVERB", "DISPERSE", "OTT"};
 static const char *const N_CLOS[] = {"1X", "2X", "4X"};
 static const int M_CLOS[] = {1, 2, 4};
-static const char *const N_SAMPLE[] = {"VOICE", "PAD"};
+static const char *N_SAMPLE[FMX_NSMP];                /* the samples' names, from fmx_samples.h (filled at the start) */
 static const char *const N_RATIO[NRAT] = {"1/4", "1/3", "1/2", "2/3", "3/4", "1", "5/4", "4/3", "7/5", "3/2", "2", "5/2", "3", "7/2",
                                           "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"};
 static const char *const N_MSRC[NMS] = {"ENV 1", "ENV 2", "LFO 1", "LFO 2", "VELO", "KEY", "AFTERT", "MODWHL", "RANDOM", "MACRO 1", "MACRO 2", "MACRO 3", "MACRO 4"};
 static const char *const N_MDST[NMD] = {"OFF", "PITCH", "PITCH 1", "PITCH 2", "PW 1", "PW 2", "WAVE", "LEVEL 1", "LEVEL 2", "NOISE",
                                         "FM", "AM", "RM", "XM 1>2", "XM 2>1", "DETUNE", "CUTOFF", "CUT 1", "CUT 2", "RES 1", "RES 2",
                                         "F BAL", "DRIVE", "D MIX", "AMP", "LFO1 RT", "LFO2 RT", "ENV1 T", "ENV2 T", "SUSTAIN",
-                                        "G POS", "G SCAN", "G SIZE", "G DENS", "G SPRAY", "G JITTER", "G P.RND", "G REV"};
+                                        "G POS", "G SCAN", "G SIZE", "G DENS", "G SPRAY", "G JITTER", "G P.RND", "G REV",
+                                        "FX1 A", "FX1 B", "FX1 MIX", "FX2 A", "FX2 B", "FX2 MIX", "EQ LOW", "EQ MID", "EQ HIGH", "CLIP DRV"};
+/* a destination's name: an effect slot's A and B are named after what they move in the effect it holds now */
+static const char *dest_name(int d)
+{
+    static const char *const A[6] = {"A", "RATE", "TIME", "DECAY", "FREQ", "DEPTH"}, *const B[6] = {"B", "DEPTH", "FEEDBK", "SIZE", "PINCH", "UP"};
+    static char b[2][12];
+    int k;
+    if (d < MD_F1A || d > MD_F2B || d == MD_F1MIX) return d >= 0 && d < NMD ? N_MDST[d] : "?";
+    k = d >= MD_F2A;
+    {
+        int t = C.fx[k].type < 0 || C.fx[k].type > 5 ? 0 : C.fx[k].type, isb = (d - (k ? MD_F2A : MD_F1A)) == 1;
+        snprintf(b[isb], sizeof b[0], "FX%d %s", k + 1, isb ? B[t] : A[t]);
+        return b[isb];
+    }
+}
+/* the destinations of the engine not in use are passed over (and shown dim where a slot still has one) */
+static int dest_ok(int d)
+{
+    int sub_only = (d >= MD_PITCH1 && d <= MD_DETUNE), gran_only = (d >= MD_GPOS && d <= MD_GREV);
+    return P.engine == ENG_GRAN ? !sub_only : !gran_only;
+}
 static const char *const N_DIVS[NDIV] = {"4 BARS", "2 BARS", "1 BAR", "1/2", "1/4", "1/8", "1/16", "1/32", "1/64", "1/96"};
 
 /* ================================================================== filters: one type selector for type and mode */
@@ -277,7 +339,7 @@ static void modmode_seti(const par_t *p, int k)
 }
 static float modamt_getf(const par_t *p) { return mod_u(modmode_geti(p)); }
 static void modamt_setf(const par_t *p, float u) { mod_put(modmode_geti(p), u); }
-static void modamt_text(const par_t *p, char *b, int n) { int m = modmode_geti(p); if (m == 0) snprintf(b, (size_t)n, "%.2f cyc", P.fm); else snprintf(b, (size_t)n, "%.0f %%", *mod_field(m) * 100.0f); }
+static void modamt_text(const par_t *p, char *b, int n) { int m = modmode_geti(p); if (m == 0) fmtf(b, (size_t)n, "%.2f cyc", P.fm); else fmtf(b, (size_t)n, "%.0f %%", *mod_field(m) * 100.0f); }
 static void mod_fix(void)                           /* a sound from before: the mode is the one with a depth, the others go */
 {
     int m = P.modmode >= 0 && P.modmode < 3 ? P.modmode : 0;
@@ -286,11 +348,18 @@ static void mod_fix(void)                           /* a sound from before: the 
     P.modmode = m;
 }
 static const char *const N_MODMODE[3] = {"FM", "AM", "RM"};
-static int smp_geti(const par_t *p) { return P.gsmp == &smp_pad; }
-static void smp_seti(const par_t *p, int k) { synth_all_off(); P.gsmp = k ? &smp_pad : &smp_voice; }
+static int smp_geti(const par_t *p) { return smp_index(P.gsmp); }
+static void smp_seti(const par_t *p, int k) { synth_all_off(); P.gsmp = &SMPS[k < 0 ? 0 : k >= FMX_NSMP ? FMX_NSMP - 1 : k]; }
 static int ui_msrc, ui_mslot;                         /* the matrix page: which source and which of its four slots */
 static int mx_dest_geti(const par_t *p) { return P.mx[ui_msrc][ui_mslot].dest; }
-static void mx_dest_seti(const par_t *p, int k) { P.mx[ui_msrc][ui_mslot].dest = k; }
+static void mx_dest_seti(const par_t *p, int k)
+{
+    int cur = P.mx[ui_msrc][ui_mslot].dest, dir = k >= cur ? 1 : -1;
+    while (k > 0 && k < NMD && !dest_ok(k)) k += dir;
+    if (k < 0 || k >= NMD) return;
+    P.mx[ui_msrc][ui_mslot].dest = k;
+}
+static void mx_dest_text(const par_t *p, char *b, int n) { snprintf(b, (size_t)n, "%s", dest_name(P.mx[ui_msrc][ui_mslot].dest)); }
 static float mx_amt_getf(const par_t *p) { return P.mx[ui_msrc][ui_mslot].amt; }
 static void mx_amt_setf(const par_t *p, float v) { P.mx[ui_msrc][ui_mslot].amt = v; }
 static int order_geti(const par_t *p) { return C.order; }
@@ -298,7 +367,20 @@ static void order_seti(const par_t *p, int k) { C.order = k; }
 static float bpm_getf(const par_t *p) { return g_bpm; }
 static void bpm_setf(const par_t *p, float v) { g_bpm = v; }
 static int fxtype_geti(const par_t *p) { return ((fxslot_p *)p->ctx)->type; }
-static void fxtype_seti(const par_t *p, int k) { ((fxslot_p *)p->ctx)->type = k; }
+/* Each effect in one slot only (a second delay or reverb would not fit in the FM-1's memory): the other slot's effect is
+ * stepped over, in the direction of the turn; at an end, the type stays. */
+static void fxtype_seti(const par_t *p, int k)
+{
+    fxslot_p *s = (fxslot_p *)p->ctx;
+    int other = (s == &C.fx[0] ? C.fx[1] : C.fx[0]).type, dir = k >= s->type ? 1 : -1;
+    if (k != FX_OFF && k == other) k += dir;
+    if (k < 0 || k >= FX_N) return;
+    s->type = k;
+}
+static void fx_fix(void)                            /* a sound from before: the same effect in both slots, the second goes */
+{
+    if (C.fx[0].type != FX_OFF && C.fx[0].type == C.fx[1].type) C.fx[1].type = FX_OFF;
+}
 static char order_names[24][12];
 static const char *order_np[24];
 
@@ -321,7 +403,7 @@ typedef struct {
     int (*active)(void);                              /* 0: the module this row belongs to is off: the row is not offered */
 } page_t;
 #define NPAGES 64
-static page_t pages[NPAGES];
+static page_t pages[NPAGES] FMX_RAMBSS;
 static int npages;
 static page_t *addp(const char *title, int group, int sym, int engine, par_t *a, par_t *b, par_t *c, par_t *d)
 {
@@ -387,12 +469,12 @@ static void fx_pages(int k)
     var(b, FX_CHORUS, pF("DELAY", &s->ch.delay, 2.0f, 40.0f, PK_LOG, U_MS), pF("SPREAD", &s->ch.spread, 0.0f, 1.0f, PK_LIN, U_PCT),
         pF("TONE", &s->ch.tone, 500.0f, 16000.0f, PK_LOG, U_HZ), pI("VOICES", &s->ch.voices, 0, 1, 4, U_PLAIN));
     var(c, FX_CHORUS, pF("FAST", &s->ch.fast, 0.0f, 0.5f, PK_LIN, U_NONE), pF("FAST RT", &s->ch.fastrate, 1.0f, 12.0f, PK_LOG, U_HZ), 0, 0);
-    var(a, FX_DELAY, type, pF("TIME L", &s->dl.tl, 10.0f, 1400.0f, PK_LOG, U_MS), pF("TIME R", &s->dl.tr, 10.0f, 1400.0f, PK_LOG, U_MS), pF("FEEDBK", &s->dl.fb, 0.0f, 0.98f, PK_LIN, U_PCT));
+    var(a, FX_DELAY, type, pF("TIME L", &s->dl.tl, 10.0f, 740.0f, PK_LOG, U_MS), pF("TIME R", &s->dl.tr, 10.0f, 740.0f, PK_LOG, U_MS), pF("FEEDBK", &s->dl.fb, 0.0f, 0.98f, PK_LIN, U_PCT));
     var(b, FX_DELAY, pF("MIX", &s->dl.mix, 0.0f, 1.0f, PK_LIN, U_PCT), pF("CROSS", &s->dl.cross, 0.0f, 1.0f, PK_LIN, U_PCT),
         pF("DAMP", &s->dl.damp, 500.0f, 16000.0f, PK_LOG, U_HZ), pF("FLUTTER", &s->dl.flut, 0.0f, 1.0f, PK_LIN, U_PCT));
     var(c, FX_DELAY, pF("SAT", &s->dl.sat, 0.0f, 1.0f, PK_LIN, U_PCT), pF("WOBBLE", &s->dl.wob, 0.0f, 3.0f, PK_SQR, U_MS),
         pF("WOB RT", &s->dl.wobrate, 0.05f, 5.0f, PK_LOG, U_HZ), pF("LOW CUT", &s->dl.hp, 20.0f, 1000.0f, PK_LOG, U_HZ));
-    var(a, FX_REVERB, type, pF("DECAY", &s->rv.rt60, 0.2f, 20.0f, PK_LOG, U_S), pF("SIZE", &s->rv.size, 0.2f, 3.0f, PK_LOG, U_X), pF("MIX", &s->rvmix, 0.0f, 1.0f, PK_LIN, U_PCT));
+    var(a, FX_REVERB, type, pF("DECAY", &s->rv.rt60, 0.2f, 20.0f, PK_LOG, U_S), pF("SIZE", &s->rv.size, 0.2f, 1.2f, PK_LOG, U_X), pF("MIX", &s->rvmix, 0.0f, 1.0f, PK_LIN, U_PCT));
     var(b, FX_REVERB, pF("PRE", &s->rv.pre, 0.0f, 180.0f, PK_SQR, U_MS), pF("DAMP", &s->rv.damp, 500.0f, 16000.0f, PK_LOG, U_HZ),
         pF("LOW CUT", &s->rv.lowcut, 20.0f, 1000.0f, PK_LOG, U_HZ), pF("WIDTH", &s->rv.width, 0.0f, 1.0f, PK_LIN, U_PCT));
     var(c, FX_REVERB, pF("DIFFUSE", &s->rv.diff, 0.0f, 0.85f, PK_LIN, U_PCT), pF("MOD", &s->rv.mod, 0.0f, 1.0f, PK_LIN, U_PCT), 0, 0);
@@ -446,7 +528,8 @@ static void build_pages(void)
          pF("SIZE", &P.gr.size, 10.0f, 1000.0f, PK_LOG, U_MS), pF("DENSITY", &P.gr.overlap, 0.5f, 16.0f, PK_LOG, U_X));
     addp("GRAIN  B", G_OSC, SY_GRAIN, EN_GRAN, pF("SPRAY", &P.gr.spray, 0.0f, 500.0f, PK_SQR, U_MS), pF("JITTER", &P.gr.jitter, 0.0f, 1.0f, PK_LIN, U_PCT),
          pF("PITCH RND", &P.gr.pitchr, 0.0f, 100.0f, PK_SQR, U_CT), pF("REVERSE", &P.gr.rev, 0.0f, 1.0f, PK_LIN, U_PCT));
-    t = pE("SAMPLE", 0, N_SAMPLE, 2, 0); t->geti = smp_geti; t->seti = smp_seti;
+    { int k; for (k = 0; k < FMX_NSMP; k++) N_SAMPLE[k] = FMX_SMP[k].name; }
+    t = pE("SAMPLE", 0, N_SAMPLE, FMX_NSMP, 0); t->geti = smp_geti; t->seti = smp_seti;
     addp("GRAIN  C", G_OSC, SY_GRAIN, EN_GRAN, pF("SHAPE", &P.gr.shape, 0.0f, 1.0f, PK_LIN, U_PCT), pF("ATTACK", &P.gr.att, 0.001f, 5.0f, PK_LOG, U_S),
          pF("RELEASE", &P.gr.rel, 0.01f, 10.0f, PK_LOG, U_S), t);
     addp("GRAIN  D", G_OSC, SY_GRAIN, EN_GRAN, pF("GAIN", &P.gr.gain, 0.0f, 2.0f, PK_LIN, U_PCT), 0, 0, 0);
@@ -504,7 +587,7 @@ static void build_pages(void)
     }
 
     /* ---- the matrix: a source, one of its slots, where it goes and how much */
-    t = pE("DEST", 0, N_MDST, NMD, 0); t->geti = mx_dest_geti; t->seti = mx_dest_seti;
+    t = pE("DEST", 0, N_MDST, NMD, 0); t->geti = mx_dest_geti; t->seti = mx_dest_seti; t->text = mx_dest_text;
     {
         par_t *amt = pF("AMOUNT", 0, -1.0f, 1.0f, PK_LIN, U_NONE);
         amt->getf = mx_amt_getf; amt->setf = mx_amt_setf;
@@ -888,8 +971,8 @@ static void sym_mtx(int x, int y, int w, int h, int a)
         uint16_t c = j == ui_mslot ? GUI_INK : GUI_SYMBOL;
         snprintf(b, sizeof b, "%d", j);
         gfx_text(x + 22, ly, gui_font_value, b, j == ui_mslot ? GUI_INK : GUI_INK_DIM);
-        gfx_text(x + 44, ly, gui_font_value, N_MDST[m->dest], m->dest ? c : GUI_INK_DIM);
-        if (m->dest) { snprintf(b, sizeof b, "%+.2f", m->amt); gfx_text(x + w - 30 - gfx_text_w(gui_font_value, b), ly, gui_font_value, b, c); }
+        gfx_text(x + 44, ly, gui_font_value, dest_name(m->dest), m->dest && dest_ok(m->dest) ? c : GUI_INK_DIM);
+        if (m->dest) { fmtf(b, sizeof b, "%+.2f", m->amt); gfx_text(x + w - 30 - gfx_text_w(gui_font_value, b), ly, gui_font_value, b, c); }
         if (j == ui_mslot) gfx_seg((float)x + 12, (float)ly + 6, (float)x + 17, (float)ly + 6, 3.0f, GUI_INK);
     }
 }
@@ -1045,20 +1128,22 @@ static void preset_step(int d)                     /* the next sound that exists
     for (n = 0; n < NTOTAL; n++) { i = (i + (d > 0 ? 1 : NTOTAL - 1)) % NTOTAL; if (preset_valid(i)) break; }
     preset_load(i);
 }
-static void engine_seti(const par_t *p, int k) { synth_all_off(); synth_hard_reset(); P.engine = k ? ENG_GRAN : ENG_SUB; ui_dirty_page = 1; }
+static void engine_seti(const par_t *p, int k) { audio_hold(1); synth_hard_reset_do(); P.engine = k ? ENG_GRAN : ENG_SUB; audio_hold(0); ui_dirty_page = 1; }
 
 static void preset_load(int k)
 {
     int grp = pages[ui_page].group;
     if (!preset_valid(k)) return;
     ui_preset = k;
-    synth_all_off();
+    audio_hold(1);                                    /* the whole sound is rewritten: the render waits */
     if (k < NPRESETS) PRESETS[k].make();
     else { char nm[NAME_LEN + 1]; pr_base(); user_load(k - NPRESETS, nm); }
-    synth_hard_reset();
+    synth_hard_reset_do();
+    mod_fix();
+    fx_fix();
+    audio_hold(0);
     ui_edited = 0;
     ui_msrc = ui_mslot = 0;
-    mod_fix();
     if (!page_on(ui_page)) { ui_page = group_first(grp); ui_row = 0; ui_sub = 0; }
     ui_dirty_page = 1;
 }
@@ -1348,7 +1433,7 @@ static void sym_macro(int x, int y, int w, int h, int a)
         for (j = 0; j < 4; j++) {
             const mslot_t *m = &P.mx[MS_M1 + k][j];
             if (!m->dest) continue;
-            if (n < 2) gfx_text_c(cx, bot + 12 + 11 * n, gui_font_label, N_MDST[m->dest], GUI_SYMBOL);
+            if (n < 2) gfx_text_c(cx, bot + 12 + 11 * n, gui_font_label, dest_name(m->dest), dest_ok(m->dest) ? GUI_SYMBOL : GUI_INK_DIM);
             n++;
         }
         if (!n) gfx_text_c(cx, bot + 12, gui_font_label, "-", GUI_INK_DIM);
@@ -1373,19 +1458,20 @@ static void pages_arrange(void)
         "MATRIX",
         "FX 1", "+FX 1  B", "FX 2", "+FX 2  B", "FX 1  MORE", "+FX 2  MORE", "FX CHAIN", "+CLIPPER", "EQ", "+EQ  B",
         "MACRO", "+AGE  MASTER", "VOICE", "+PLAY  CTRL", "MIDI", "+CC MAP"};
-    static page_t out[NPAGES];
-    static uint8_t used[NPAGES];
     int i, k, n = 0;
     for (i = 0; i < npages; i++)
         for (k = 0; k < (int)(sizeof RENAME / sizeof RENAME[0]); k++) if (!strcmp(pages[i].title, RENAME[k][0])) pages[i].title = RENAME[k][1];
-    memset(used, 0, sizeof used);
-    for (k = 0; k < (int)(sizeof ORDER / sizeof ORDER[0]); k++) {
+    for (i = 0; i < npages; i++) pages[i].row2 = 0;
+    for (k = 0; k < (int)(sizeof ORDER / sizeof ORDER[0]); k++) {   /* in place: each listed page moved up to the next place */
         const char *t = ORDER[k] + (ORDER[k][0] == '+');
-        for (i = 0; i < npages; i++)
-            if (!used[i] && !strcmp(pages[i].title, t)) { out[n] = pages[i]; out[n].row2 = ORDER[k][0] == '+'; used[i] = 1; n++; break; }
+        for (i = n; i < npages; i++)
+            if (!strcmp(pages[i].title, t)) {
+                page_t g = pages[i];
+                memmove(&pages[n + 1], &pages[n], sizeof(page_t) * (size_t)(i - n));
+                pages[n] = g; pages[n].row2 = ORDER[k][0] == '+'; n++;
+                break;
+            }
     }
-    for (i = 0; i < npages; i++) if (!used[i]) { out[n] = pages[i]; out[n].row2 = 0; n++; }
-    memcpy(pages, out, sizeof(page_t) * (size_t)n);
     {   /* rows that belong to a module that can be off */
         static const struct { const char *t; int (*f)(void); } A[] = {
             {"EQ", act_eq}, {"EQ  B", act_eq}, {"CLIPPER", act_clip}, {"ROUTING", act_f2}, {"G ROUTING", act_gf2},
@@ -1400,28 +1486,28 @@ typedef struct { int8_t note; uint8_t acc, slide; } pstep_t;
 static const pstep_t PAT[16] = {{0, 1, 0}, {0, 0, 0}, {12, 0, 1}, {0, 0, 0}, {3, 1, 0}, {-1, 0, 0}, {15, 0, 1}, {3, 0, 0},
                                 {7, 1, 0}, {0, 0, 0}, {10, 0, 1}, {12, 1, 1}, {0, 0, 0}, {-1, 0, 0}, {5, 0, 0}, {-2, 1, 1}};
 static int seq_on, seq_step, seq_note = -1;
-static double seq_t;                                  /* samples to the next step */
+static float seq_t;                                   /* samples to the next step */
 static float seq_gate;
 static void seq_tick(int frames)
 {   /* called per audio block: steps of 1/16 at TEMPO, the gate half a step unless the next one slides */
-    double step = 44100.0 * 60.0 / (double)g_bpm / 4.0;
-    if (!seq_on) { if (seq_note >= 0) { synth_note_off(seq_note); seq_note = -1; } return; }
+    float step = 44100.0f * 60.0f / g_bpm / 4.0f;
+    if (!seq_on) { if (seq_note >= 0) { synth_note_off_now(seq_note); seq_note = -1; } return; }
     seq_t -= frames;
     if (seq_note >= 0 && seq_gate > 0.0f) {
         seq_gate -= (float)frames;
-        if (seq_gate <= 0.0f) { synth_note_off(seq_note); seq_note = -1; }
+        if (seq_gate <= 0.0f) { synth_note_off_now(seq_note); seq_note = -1; }
     }
-    if (seq_t <= 0.0) {
+    if (seq_t <= 0.0f) {
         const pstep_t *s = &PAT[seq_step & 15], *nx = &PAT[(seq_step + 1) & 15];
         int base = 36 + 12 * ui_oct;
         seq_t += step;
-        if (s->note == -1 && !s->slide) { if (seq_note >= 0) { synth_note_off(seq_note); seq_note = -1; } }
+        if (s->note == -1 && !s->slide) { if (seq_note >= 0) { synth_note_off_now(seq_note); seq_note = -1; } }
         else {
             int n = base + s->note, prev = seq_note;
-            synth_note_on(n, s->acc ? 1.0f : 0.8f, s->acc, s->slide && prev >= 0);
-            if (prev >= 0 && prev != n) synth_note_off(prev);
+            synth_note_on_now(n, s->acc ? 1.0f : 0.8f, s->acc, s->slide && prev >= 0);
+            if (prev >= 0 && prev != n) synth_note_off_now(prev);
             seq_note = n;
-            seq_gate = nx->slide ? 0.0f : (float)(step * 0.5);
+            seq_gate = nx->slide ? 0.0f : step * 0.5f;
         }
         seq_step++;
     }
@@ -1431,17 +1517,6 @@ static void seq_tick(int frames)
 static uint32_t keys_was, btn_was;
 static int key_note[NKEYS];
 
-static void ui_keys(void)
-{
-    uint32_t k = plat_keys(), ch = k ^ keys_was;
-    int i;
-    for (i = 0; i < NKEYS; i++)
-        if (ch & (1u << i)) {
-            if (k & (1u << i)) { key_note[i] = 53 + i + 12 * ui_oct; synth_note_on(key_note[i], 1.0f, 0, 0); midi_led = 255; }
-            else synth_note_off(key_note[i]);
-        }
-    keys_was = k;
-}
 
 static void ui_midi(void)
 {
@@ -1485,7 +1560,7 @@ static void ui_buttons(void)
     if (dn & (1u << B_FX)) group_go(G_FX);
     if (dn & (1u << B_GLO)) group_go(G_GLO);
     if (dn & (1u << B_HOME)) { ui_page = 0; while (!page_on(ui_page)) ui_page++; ui_row = 0; ui_sub = 0; ui_dirty_page = 1; }
-    if (dn & (1u << B_PLAY)) { seq_on = !seq_on; seq_step = 0; seq_t = 0.0; }
+    if (dn & (1u << B_PLAY)) { seq_on = !seq_on; seq_step = 0; seq_t = 0.0f; }
     if (dn & (1u << B_SEQ)) { seq_on = 0; synth_all_off(); }   /* SEQ: everything off (a stuck note, a runaway loop) */
 }
 
@@ -1563,20 +1638,40 @@ void ravel_start(void)
     ui_dirty_page = 1;
 }
 
+static void keys_render(void)                       /* the panel's keys, read by the render: a note starts or ends at once,
+                                                      * however busy the UI is (and the UI never touches a voice) */
+{
+    uint32_t k = plat_keys(), ch = k ^ keys_was;
+    int i;
+    for (i = 0; i < NKEYS; i++)
+        if (ch & (1u << i)) {
+            if (k & (1u << i)) { key_note[i] = 53 + i + 12 * ui_oct; synth_note_on_now(key_note[i], 1.0f, 0, 0); midi_led = 255; }
+            else synth_note_off_now(key_note[i]);
+        }
+    keys_was = k;
+}
 void rv_render(int32_t *out, int frames)
 {
+    if (!g_hold) keys_render();
     seq_tick(frames);
-    synth_render(out, frames);
+    FMX_FAR(synth_render)(out, frames);
 }
 
 void ui_input_only(void)
 {
     ui_midi();
-    ui_keys();
 }
 
 void ui_frame(void)
 {
+#ifdef FMX_FM1
+    static int c2_tried;
+    if (!c2_tried) {                                  /* the second core, on from the start; after a crash or reset while it ran, off until power-off */
+        c2_tried = 1;
+        if (plat_par_on(1) == 0) g_cores2 = 1;
+        else { snprintf(ui_msg, sizeof ui_msg, "ONE CORE"); ui_msg_until = plat_ms() + 3000u; }
+    }
+#endif
     ui_input_only();
     ui_buttons();
     ui_encoders();
@@ -1590,6 +1685,24 @@ void ui_frame(void)
     }
     if (ui_dirty_page) page_show();
     hdr_tick();
+#ifdef FMX_BENCH
+    {   /* the header: how much of a core the voices and the effects take (% of 8163 cycles a sample at 360 MHz) */
+        static uint32_t seen;
+        if (bn_frames_s && bn_voice_s + bn_frames_s != seen) {
+            uint32_t per = 360000000u / 44100u;           /* against the real 360 MHz, whatever clock the emulator runs at */
+            seen = bn_voice_s + bn_frames_s;
+            /* the main core's whole block (its voices, the wait, the tape) and the second core's (its voices, the effects) */
+            snprintf(ui_hdr_page, sizeof ui_hdr_page, "K0 %u K1 %u", (unsigned)((uint64_t)bn_voice_s * 100u / ((uint64_t)bn_frames_s * per)),
+                     (unsigned)((uint64_t)bn_chain_s * 100u / ((uint64_t)bn_frames_s * per)));
+#ifdef FMX_ARENA
+            snprintf(ui_hdr_info, sizeof ui_hdr_info, "N%d/%d A%u", synth_voices_on(), g_vlim, (unsigned)(fmx_arena_used() >> 10));
+#else
+            snprintf(ui_hdr_info, sizeof ui_hdr_info, "N%d", synth_voices_on());
+#endif
+            gui_dirty(0, 0, GUI_W, 26);
+        }
+    }
+#endif
     if (!(cur()->lo[0] && !ui_saving)) gui_symbol_set(&w_sym, sym_arg());
     if (ui_msg[0] && (int32_t)(ui_msg_until - plat_ms()) <= 0) { ui_msg[0] = 0; hdr_info(); }
     if (prefs_due && (int32_t)(prefs_due - plat_ms()) <= 0) { prefs_due = 0; prefs_save(); }

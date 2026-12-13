@@ -1,0 +1,24 @@
+/* back to the flash maths (after the DSP) */
+#undef acosf
+#undef asinf
+#undef atan2f
+#undef atanf
+#undef cbrtf
+#undef cosf
+#undef coshf
+#undef exp2f
+#undef expf
+#undef fmaxf
+#undef fminf
+#undef fmodf
+#undef hypotf
+#undef log10f
+#undef log2f
+#undef logf
+#undef powf
+#undef rintf
+#undef sinf
+#undef sinhf
+#undef sqrtf
+#undef tanf
+#undef tanhf
