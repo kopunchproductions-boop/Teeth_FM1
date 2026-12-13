@@ -9,7 +9,7 @@ Around the engines: two filter slots (multimode, scream, acid 303, comb) in seri
 
 ## Try it
 
-Open `emulator/teeth-emulator.html` in Chrome or Edge, then click once to start the sound. It is the firmware itself, built for the browser on the simulated FM-1. Use the screen and the knobs, your computer keyboard or a MIDI controller.
+**[Open the emulator](https://kopunchproductions-boop.github.io/Teeth_FM1/emulator/teeth-emulator.html)** in Chrome or Edge, then click once to start the sound (or download `emulator/teeth-emulator.html` and open it offline). It is the firmware itself, built for the browser on the simulated FM-1. Use the screen and the knobs, your computer keyboard or a MIDI controller.
 
 ## Where things are
 
