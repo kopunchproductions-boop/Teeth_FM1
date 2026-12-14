@@ -326,7 +326,7 @@ static inline __attribute__((always_inline)) float ffl(float x)
 }
 static inline __attribute__((always_inline)) float mtof(float n) { return 440.0f * exp2f((n - 69.0f) / 12.0f); }
 
-static FMX_HOT2 float wv(int wf, float p, float pw)      /* the naive wave at phase p in [0,1) */
+static inline __attribute__((always_inline)) float wv(int wf, float p, float pw)      /* the naive wave at phase p in [0,1) */
 {
     switch (wf) {
     case W_SAW:   return 2.0f * p - 1.0f;
@@ -339,13 +339,13 @@ static FMX_HOT2 float wv(int wf, float p, float pw)      /* the naive wave at ph
 /* One-sample-late band-limiting. A step of size J that happened `since` samples before the current sample
  * (0..1) corrects the current sample by -J/2 (1-since)^2 and the one before it by +J/2 since^2. */
 typedef struct { float prev, cur; } bl_t;
-static inline FMX_HOT2 void bl_step(bl_t *b, float J, float since)
+static inline __attribute__((always_inline)) void bl_step(bl_t *b, float J, float since)
 {
     if (!g_blep) return;
     b->prev += 0.5f * J * since * since;
     b->cur -= 0.5f * J * (1.0f - since) * (1.0f - since);
 }
-static inline FMX_HOT2 float bl_out(bl_t *b, float x)
+static inline __attribute__((always_inline)) float bl_out(bl_t *b, float x)
 {
     float o = b->prev;
     b->prev = b->cur + x;
@@ -395,7 +395,7 @@ static FMX_HOT2 float fold(float u)                      /* triangle fold: 0 at 
 typedef struct { int nh; const float *he; } hbd_t;  /* nh: the even taps (half the length plus a half) */
 #include "fmx_halfband.h"
 typedef struct { float x[64]; float a[16]; int p, q; } hb_t;   /* (up to 63 taps) */
-static inline FMX_HOT float hb_even(hb_t *h, const hbd_t *d, float in)
+static inline __attribute__((always_inline)) float hb_even(hb_t *h, const hbd_t *d, float in)
 {   /* pushes in, returns the even taps' sum over the history */
     const float *x, *he = d->he;
     float s = 0.0f;
@@ -433,7 +433,7 @@ static inline FMX_HOT2 void hb_up(hb_t *h, int lvl, float in, float *y0, float *
     *y0 = 2.0f * hb_even(h, d, in);
     *y1 = h->x[h->p + (d->nh / 2 - 1)];              /* 2 x the centre (1/2), at its delay */
 }
-static inline FMX_HOT2 float hb_dn(hb_t *h, int lvl, float a, float b)
+static FMX_HOT float hb_dn(hb_t *h, int lvl, float a, float b)
 {   /* 2x down: a then b in, one out */
     const hbd_t *d = &HBD[lvl];
     h->q = (h->q + 15) & 15;
@@ -1936,7 +1936,7 @@ static int mx_grp;                                    /* the groups of destinati
 static unsigned g_mxgen;
 static float g_mdc[2][NMD];
 static chaos_eff_t g_ce;                              /* AGE's depths for the patch: once a block too */
-static inline FMX_HOT2 float e2z(float x) { return FNZ(x) ? exp2f(x) : 1.0f; }   /* 2^x, without the call for no modulation */
+static inline __attribute__((always_inline)) float e2z(float x) { return FNZ(x) ? exp2f(x) : 1.0f; }   /* 2^x, without the call for no modulation */
 static FMX_HOT2 void mx_prepare(const patch_t *P0)
 {
     int k, j;

@@ -284,40 +284,51 @@ static volatile int fx_bad;                 /* the chain made a NaN: the sound i
 static uint32_t bn_c1;                      /* the second core's work this block */
 #endif
 #ifdef FMX_BENCH
-/* THE PROCESSOR'S OWN COSTS, a third time (bench: once at the start, the least of 8 tries; the bench page's fifth screen).
- * test12's and test13's chains were not what they seemed (their code, compiled): the 64 additions and multiplications were
- * moved past the second clock read (so "1"), and the compare's chain held a multiplication and an addition as well. Here a
- * K() after each step keeps it where it is and as it is (an empty asm that says the value was read and changed: no
- * instruction), every chain is 4 steps a turn of the loop, and a loop with no work in it is taken off. Shown: LOOP, the
- * cycles of a turn of that empty loop; then the cycles a step costs when the next one waits on it, in tenths: an addition,
- * a multiplication, fmin, a pick of one of two by a float compare, the same by an integer compare, an int to float and
- * back. */
+/* THE PROCESSOR'S OWN COSTS, a fourth time (bench: once at the start, the least of 8 tries; the bench page's fifth screen).
+ * test14 (K() after each step, four steps a turn, the empty loop taken off) measured: a turn of a loop 8 cycles, an addition
+ * or a multiplication 2, fmin 1, a pick by a float or an integer compare 2.8, an int to float and back 2. Here what is left
+ * to know: LOOP again (the reference, cycles a turn), then in tenths of a cycle a step: ADD (as test14, to compare), CALL (a
+ * call to an empty function and its return), a load whose address is the load before's (the time until its value can be
+ * used) from each memory the voices read: LD POOL (the voices' and the patch's state), LD RAM (the main RAM), LD FLASH
+ * (constant tables, through the cache); LD x4: four loads side by side, nothing waiting on them (what one costs then). */
 #define BN_K(v) __asm__ volatile("" : "+r"(v))
+#ifndef FMX_RAMBSS
+#define FMX_RAMBSS
+#endif
 static uint32_t bn_cal[7];
 static volatile float bn_vf[2] = {1.0001f, 0.9999f};
-static volatile int bn_vi = 7;
+static void *bn_lpool[8];                                   /* (the app's own: in the pool on the FM-1) */
+static void *bn_lram[8] FMX_RAMBSS;                         /* (the main RAM) */
+static const void *const bn_lflash[8] = {&bn_lflash[0], &bn_lflash[1], &bn_lflash[2], &bn_lflash[3], &bn_lflash[4], &bn_lflash[5], &bn_lflash[6], &bn_lflash[7]};
+static void *volatile bn_sink;
+static __attribute__((noinline)) int bn_id(int x) { BN_K(x); return x; }
 static void bn_calibrate(void)
 {
     uint32_t t, b[7], k;
-    int r, i, q, w;
-    float x, y, z;
+    int r, i, q;
+    float x, y;
+    void *pa;
+    for (k = 0; k < 8; k++) { bn_lpool[k] = &bn_lpool[k]; bn_lram[k] = &bn_lram[k]; }
     for (k = 0; k < 7; k++) b[k] = 0xffffffffu;
     for (r = 0; r < 8; r++) {
-        y = bn_vf[1]; z = bn_vf[0]; w = bn_vi;
+        y = bn_vf[1];
         x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) { BN_K(x); } t = plat_cycles() - t; if (t < b[0]) b[0] = t; bn_vf[0] = x;
         x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) { x = x + y; BN_K(x); x = x + y; BN_K(x); x = x + y; BN_K(x); x = x + y; BN_K(x); }
         t = plat_cycles() - t; if (t < b[1]) b[1] = t; bn_vf[0] = x;
-        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) { x = x * y; BN_K(x); x = x * y; BN_K(x); x = x * y; BN_K(x); x = x * y; BN_K(x); }
-        t = plat_cycles() - t; if (t < b[2]) b[2] = t; bn_vf[0] = x;
-        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) { x = __builtin_fminf(x, z); BN_K(x); x = __builtin_fminf(x, z); BN_K(x); x = __builtin_fminf(x, z); BN_K(x); x = __builtin_fminf(x, z); BN_K(x); }
-        t = plat_cycles() - t; if (t < b[3]) b[3] = t; bn_vf[0] = x;
-        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) { x = x > z ? y : x; BN_K(x); x = x > z ? y : x; BN_K(x); x = x > z ? y : x; BN_K(x); x = x > z ? y : x; BN_K(x); }
-        t = plat_cycles() - t; if (t < b[4]) b[4] = t; bn_vf[0] = x;
-        q = bn_vi; t = plat_cycles(); for (i = 0; i < 64; i++) { q = q > 40 ? w : q; BN_K(q); q = q > 40 ? w : q; BN_K(q); q = q > 40 ? w : q; BN_K(q); q = q > 40 ? w : q; BN_K(q); }
-        t = plat_cycles() - t; if (t < b[5]) b[5] = t; bn_vi = q;
-        q = bn_vi; t = plat_cycles(); for (i = 0; i < 64; i++) { x = (float)q; BN_K(x); q = (int)x; BN_K(q); x = (float)q; BN_K(x); q = (int)x; BN_K(q);
-                                                                 x = (float)q; BN_K(x); q = (int)x; BN_K(q); x = (float)q; BN_K(x); q = (int)x; BN_K(q); }
-        t = plat_cycles() - t; if (t < b[6]) b[6] = t; bn_vi = q;
+        q = r; t = plat_cycles(); for (i = 0; i < 64; i++) { q = bn_id(q); q = bn_id(q); q = bn_id(q); q = bn_id(q); }
+        t = plat_cycles() - t; if (t < b[2]) b[2] = t; bn_vf[1] = y + (float)(q & 1) * 1e-9f;
+#define BN_CHAIN(arr, slot) do { pa = (void *)&arr[r & 7]; t = plat_cycles(); \
+            for (i = 0; i < 64; i++) { pa = *(void *const *)pa; BN_K(pa); pa = *(void *const *)pa; BN_K(pa); pa = *(void *const *)pa; BN_K(pa); pa = *(void *const *)pa; BN_K(pa); } \
+            t = plat_cycles() - t; if (t < b[slot]) b[slot] = t; bn_sink = pa; } while (0)
+        BN_CHAIN(bn_lpool, 3);
+        BN_CHAIN(bn_lram, 4);
+        BN_CHAIN(bn_lflash, 5);
+#undef BN_CHAIN
+        {   void *const *pp = (void *const *)bn_lpool; void *c0, *c1, *c2, *c3;
+            t = plat_cycles();
+            for (i = 0; i < 64; i++) { BN_K(pp); c0 = pp[0]; c1 = pp[1]; c2 = pp[2]; c3 = pp[3]; BN_K(c0); BN_K(c1); BN_K(c2); BN_K(c3); }
+            t = plat_cycles() - t; if (t < b[6]) b[6] = t; bn_sink = c0;
+        }
     }
     bn_cal[0] = (b[0] + 32u) / 64u;                                     /* LOOP: cycles a turn */
     for (k = 1; k < 7; k++)                                             /* the rest: tenths of a cycle a step (4 steps a turn) */
