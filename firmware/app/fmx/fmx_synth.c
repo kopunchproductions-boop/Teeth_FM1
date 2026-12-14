@@ -17,8 +17,12 @@
 #endif
 #ifdef FMX_BENCH
 static uint32_t bn_voice, bn_chain, bn_frames, bn_voice_s, bn_chain_s, bn_frames_s, bn_resets, bn_notes;
-static uint32_t bn_ms[BM_N], bn_ctr;               /* the modules' time (proto.c: bn_m), on one sample in 16, over the last half second */
-#define BN_S(c, i) (bn_s[c] = ((bn_ctr + (uint32_t)(i)) & 15u) == 0u)
+static uint32_t bn_ms[BM_N], bn_ctr;               /* the modules' time (proto.c: bn_m), on one sample in 17, over the last half second */
+/* one sample in 17, each core counting its own: not 16, which is the control rate's period (the filters' coefficients, the
+ * oscillators' tunings, every 16 samples) and ECO's (4): test 9 measured the same phase of it each time, the costly sample
+ * or the cheap one, and a module could read more than the whole core */
+static int bn_cd[3];
+#define BN_S(c, i) ((void)(i), bn_s[c] = --bn_cd[c] < 0 ? (bn_cd[c] = 16, 1) : 0)
 #else
 #define BN_S(c, i) ((void)0)
 #endif
@@ -529,6 +533,9 @@ static FMX_HOT void synth_render_(int32_t *out, int frames)
     while (frames > 0) {
         int n = frames > 64 ? 64 : frames, i, par = 0;
         uint32_t t0 = BN_NOW();
+#ifdef FMX_BENCH
+        bn_s[0] = 1; bm_mark(0, -1); bm_mark(0, BM_OH); bn_s[0] = 0;   /* (a mark's own time, once a block) */
+#endif
         q_stale = 3; g_lfoblk++; g_eco = g_eco_req;   /* (ECO: the UI's setting, the same for both cores all the block) */                    /* the routed patch copies and the LFOs' point order: anew once a block */
         mx_prepare(&P);                             /* the matrix list and AGE's depths, before either core needs them */
         lfo_shape_c(&P.lfo[0], 0.0f); lfo_shape_c(&P.lfo[1], 0.0f);   /* (the point order, filled here, only read by the voices) */
@@ -580,7 +587,14 @@ static FMX_HOT void synth_render_(int32_t *out, int frames)
         bn_ctr += (uint32_t)n;
         if (bn_frames >= 22050u) {
             bn_voice_s = bn_voice; bn_chain_s = bn_chain; bn_frames_s = bn_frames; bn_voice = bn_chain = bn_frames = 0;
-            for (i = 0; i < BM_N; i++) { bn_ms[i] = bn_m[0][i] + bn_m[1][i] + bn_m[2][i]; bn_m[0][i] = bn_m[1][i] = bn_m[2][i] = 0; }
+            {   /* each module's time less its marks' own (BM_OH: the mean of a mark with nothing measured) */
+                uint32_t oh = bn_n[0][BM_OH] ? bn_m[0][BM_OH] / bn_n[0][BM_OH] : 0u;
+                for (i = 0; i < BM_N; i++) {
+                    uint32_t m = bn_m[0][i] + bn_m[1][i] + bn_m[2][i], c = (bn_n[0][i] + bn_n[1][i] + bn_n[2][i]) * oh;
+                    bn_ms[i] = i == BM_OH ? oh : m > c ? m - c : 0u;
+                    bn_m[0][i] = bn_m[1][i] = bn_m[2][i] = 0; bn_n[0][i] = bn_n[1][i] = bn_n[2][i] = 0;
+                }
+            }
         }
 #else
         (void)t0;

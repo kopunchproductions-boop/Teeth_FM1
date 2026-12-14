@@ -1872,16 +1872,16 @@ void ui_frame(void)
                  * 1. the cores running, the notes sounding / allowed, the guard's average load (%), and its state: X the effects
                  *    bypassed, R something made cheaper (unison, oversampling, clipper, disperser, grains), nothing: all as set; E: ECO
                  * 2. OS oscillators, FI filters (and noise), DI distortion: % of a core, all the voices together
-                 * 3. MO the modulations (envelopes, LFOs, matrix, AGE), GR the grains
+                 * 3. M the modulations (ENV2, LFOs, matrix, AGE), R the routed patch, A ENV1 and the output, G the grains
                  * 4. F1 F2 the two effects, EC the EQ and the clipper */
                 unsigned sc = (unsigned)(plat_ms() / 2000u) % 4u, pc[BM_N], k;
                 uint64_t dn = (uint64_t)bn_frames_s * per;
                 int rl = g_dos_off || g_osc_cap < 8 || g_uni_cap < NU || g_clip_cap < 4 || g_disp_cap < DPN || g_grmax < GRN;
-                for (k = 0; k < BM_N; k++) pc[k] = (unsigned)((uint64_t)bn_ms[k] * 1600u / dn);
+                for (k = 0; k < BM_N; k++) pc[k] = (unsigned)((uint64_t)bn_ms[k] * 1700u / dn);
                 if (sc == 0) snprintf(ui_hdr_info, sizeof ui_hdr_info, "%dC N%d/%d L%u%s%s", g_cores2 ? 2 : 1, synth_voices_on(), g_vlim,
                                       (unsigned)(g_lavg * 100.0f + 0.5f), g_fx_off ? "X" : rl ? "R" : "", g_eco ? "E" : "");
                 else if (sc == 1) snprintf(ui_hdr_info, sizeof ui_hdr_info, "OS%u FI%u DI%u", pc[BM_OSC], pc[BM_FIL], pc[BM_DIS]);
-                else if (sc == 2) snprintf(ui_hdr_info, sizeof ui_hdr_info, "MO%u GR%u", pc[BM_MOD], pc[BM_GR]);
+                else if (sc == 2) snprintf(ui_hdr_info, sizeof ui_hdr_info, "M%u R%u A%u G%u", pc[BM_MOD], pc[BM_RT], pc[BM_AMP], pc[BM_GR]);
                 else snprintf(ui_hdr_info, sizeof ui_hdr_info, "F1 %u F2 %u EC%u", pc[BM_FX1], pc[BM_FX2], pc[BM_EQC]);
             }
             gui_dirty(0, 0, GUI_W, HDR_DIRTY);

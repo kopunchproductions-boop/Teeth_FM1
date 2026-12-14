@@ -72,17 +72,17 @@ static inline __attribute__((always_inline)) float fmx_i(float a, float b) { ret
 #undef fmaxf
 #define fminf fmn_i
 #define fmaxf fmx_i
-/* bench builds (FMX_BENCH): where a voice's and the effects' time goes, module by module, on one sample in 16 (each mark reads
+/* bench builds (FMX_BENCH): where a voice's and the effects' time goes, module by module, on one sample in 17 (each mark reads
  * the cycle counter: on every sample it would itself be a part of the load). [0] [1] the cores' voices, [2] the effects;
  * each mark adds the time since the last one to a module. fmx_synth.c sets bn_s, sums and shows them (fmx_ui.c). */
-enum { BM_OSC, BM_FIL, BM_DIS, BM_MOD, BM_GR, BM_FX1, BM_FX2, BM_EQC, BM_N };
+enum { BM_OSC, BM_FIL, BM_DIS, BM_MOD, BM_GR, BM_FX1, BM_FX2, BM_EQC, BM_RT, BM_AMP, BM_OH, BM_N };   /* RT: the routed patch; AMP: ENV1 and the output; OH: a mark's own time (two marks with nothing between), taken off the others */
 #ifdef FMX_BENCH
-static uint32_t bn_m[3][BM_N], bn_t0[3];
+static uint32_t bn_m[3][BM_N], bn_n[3][BM_N], bn_t0[3];
 static int bn_s[3];
 static FMX_HOT2 __attribute__((noinline)) void bm_mark(int c, int k)   /* (one copy, in the pool: the fast RAM is full) */
 {
     uint32_t t = FMX_FAR(plat_cycles)();
-    if (k >= 0) bn_m[c][k] += t - bn_t0[c];
+    if (k >= 0) { bn_m[c][k] += t - bn_t0[c]; bn_n[c][k]++; }
     bn_t0[c] = t;
 }
 #define BM_START(c) do { if (bn_s[c]) bm_mark(c, -1); } while (0)
@@ -2012,6 +2012,7 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
             v->ampg = ampg;
         }
     }
+    BM(core, BM_MOD);
     routed = cut != 0.0f || pit2 != 0.0f || fmx != 0.0f || CE.wave > 0.0f || mxon;
     if (routed) {                                     /* every route lands in a per-voice copy of the patch */
         q_fresh(Qp, P0, core);
@@ -2061,6 +2062,7 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
         }
         P = &Q;
     }
+    BM(core, BM_RT);
 #undef Q
     if (v->ft != v->f) {                              /* slide: an exponential glide in pitch (before the modulation, which is undone after) */
         v->f *= powf(v->ft / v->f, 1.0f - expf(-3.0f / (v->gt * FS + 1.0f)));
@@ -2148,7 +2150,7 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
     out = x * e1 * ampg * (1.0f + 0.6f * v->accs);
     v->last = out;
     if (v->xf != 0.0f) { out += v->xf; v->xf *= 0.9887f; if (fabsf(v->xf) < 1e-6f) v->xf = 0.0f; }   /* 2 ms */
-    BM(core, BM_MOD);
+    BM(core, BM_AMP);
     return out;
 }
 
