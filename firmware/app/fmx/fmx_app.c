@@ -7,5 +7,6 @@
 #ifdef FMX_FM1
 #include "fm1/fmx_ram_unmap.h"                /* (the DSP above calls the maths in RAM; the rest, the flash's) */
 #endif
+#include "fmx_seq.c"
 #include "fmx_store.c"
 #include "fmx_ui.c"

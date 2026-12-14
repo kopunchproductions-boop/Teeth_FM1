@@ -6,10 +6,12 @@
  *   ALGO         every page in turn
  *   EDIT         oscillators (or grains)     SCL       filters and drive
  *   ENV          envelopes                   LFO       LFOs
- *   ARP          modulation matrix           FX        effects, EQ, clipper
+ *   ARP          the arpeggiator (held: on/off)            FX        effects, EQ, clipper
+ *   SEQ          the sequencer (held: everything off)      LFO       LFOs and the modulation matrix
  *   GLO          voice, tempo, AGE, master   HOME      the first page
  *   PRESET       the sounds                  OCT- OCT+ octave
- *   PLAY         a test pattern (16 steps, accents and slides) with the sound as it is
+ *   PLAY         the sequencer: play / stop  REC       record into it (stopped: step by step, SEQ a rest;
+ *                                                      playing: live); held while a knob turns: MIDI learn
  *
  * A section's button pressed again goes to its next page. Continuous controls show their value for a moment while
  * turned; selectors always show theirs; on/off parameters are lit buttons, A/B and A/B/C ones toggle switches. */
@@ -380,9 +382,9 @@ static void fx_fix(void)                            /* a sound from before: the 
 }
 
 /* ================================================================== pages */
-enum { G_OSC, G_FILT, G_ENV, G_LFO, G_MTX, G_FX, G_GLO, G_N };
-static const char *const G_NAME[G_N] = {"OSC", "FILTER", "ENV", "LFO", "MATRIX", "FX", "GLOBAL"};
-enum { SY_NONE, SY_WAVE1, SY_WAVE2, SY_FROUTE, SY_GROUTE, SY_FX, SY_LFO1, SY_LFO2, SY_ENV, SY_MTX, SY_MOD, SY_GRAIN, SY_TEXT, SY_SAVE, SY_MIDI, SY_CCMAP, SY_MACRO, SY_SAMPLE };
+enum { G_OSC, G_FILT, G_ENV, G_LFO, G_ARP, G_FX, G_GLO, G_SEQ, G_N };
+static const char *const G_NAME[G_N] = {"OSC", "FILTER", "ENV", "LFO", "ARP", "FX", "GLOBAL", "SEQ"};
+enum { SY_NONE, SY_WAVE1, SY_WAVE2, SY_FROUTE, SY_GROUTE, SY_FX, SY_LFO1, SY_LFO2, SY_ENV, SY_MTX, SY_MOD, SY_GRAIN, SY_TEXT, SY_SAVE, SY_MIDI, SY_CCMAP, SY_MACRO, SY_SAMPLE, SY_SEQ };
 enum { EN_BOTH, EN_SUB, EN_GRAN };
 #define NVAR 9
 typedef struct {
@@ -399,7 +401,7 @@ typedef struct {
     const char *lo_title;
     int (*active)(void);                              /* 0: the module this row belongs to is off: the row is not offered */
 } page_t;
-#define NPAGES 64
+#define NPAGES 72
 static page_t pages[NPAGES] FMX_RAMBSS;
 static int npages;
 static page_t *addp(const char *title, int group, int sym, int engine, par_t *a, par_t *b, par_t *c, par_t *d)
@@ -701,7 +703,7 @@ static void build_pages(void)
         par_t *amt = pF("AMOUNT", 0, -1.0f, 1.0f, PK_LIN, U_NONE);
         amt->getf = mx_amt_getf; amt->setf = mx_amt_setf;
         { par_t *ms = pE("SOURCE", &ui_msrc, N_MSRC, NMS, 0), *sl = pI("SLOT", &ui_mslot, 0, 0, 3, U_PLAIN); ms->uionly = sl->uionly = 1;
-          addp("MATRIX", G_MTX, SY_MTX, EN_BOTH, ms, sl, t, amt); }
+          addp("MATRIX", G_LFO, SY_MTX, EN_BOTH, ms, sl, t, amt); }
     }
 
     /* ---- effects */
@@ -722,14 +724,14 @@ static void build_pages(void)
     addp("VOICE", G_GLO, SY_TEXT, EN_BOTH, pT("VOICES", &P.mono, N_POLY, 2, 0), pB("LEGATO", &P.legato), pF("GLIDE", &P.glide, 0.0f, 2.0f, PK_SQR, U_S), t)->text = "4 VOICES / MONO";
     t = pF("TEMPO", 0, 40.0f, 240.0f, PK_LIN, U_BPM); t->getf = bpm_getf; t->setf = bpm_setf;
     addp("PLAY  CTRL", G_GLO, SY_TEXT, EN_BOTH, t, pF("MOD WHEEL", &P.mw, 0.0f, 1.0f, PK_LIN, U_PCT), pF("AFTERT", &P.at, 0.0f, 1.0f, PK_LIN, U_PCT),
-         pF("SLIDE", &P.slide, 0.01f, 0.5f, PK_LOG, U_S))->text = "PLAY: TEST PATTERN";
+         pF("SLIDE", &P.slide, 0.01f, 0.5f, PK_LOG, U_S))->text = "PLAY CTRL";
     addp("AGE  MASTER", G_GLO, SY_TEXT, EN_BOTH, pF("AGE", &P.age, 0.0f, 1.0f, PK_LIN, U_PCT), pT("CHAOS", &P.ch_mode, N_CHAOS, 2, 0),
          pF("SLOPE", &P.ch_slope, 0.0f, 1.0f, PK_LIN, U_PCT), pF("MASTER", &C.master, -30.0f, 6.0f, PK_LIN, U_DB))->text = "AGE";
 }
 
 /* ================================================================== presets */
 typedef struct { const char *name; void (*make)(void); } preset_t;
-static void pr_base(void) { patch_default(&P); chain_default(&C); C.master = -12.0f; P.gsmp = &smp_voice; P.gr = (gran_p){0}; P.gr.gain = 1.0f; P.gr.size = 200.0f; P.gr.overlap = 4.0f; P.gr.scan = 1.0f; P.gr.att = 0.01f; P.gr.rel = 0.5f; gfilt_default(&P.gr.gf1); gfilt_default(&P.gr.gf2); g_bpm = 120.0f; }
+static void pr_base(void) { patch_default(&P); chain_default(&C); C.master = -12.0f; P.gsmp = &smp_voice; P.gr = (gran_p){0}; P.gr.gain = 1.0f; P.gr.size = 200.0f; P.gr.overlap = 4.0f; P.gr.scan = 1.0f; P.gr.att = 0.01f; P.gr.rel = 0.5f; gfilt_default(&P.gr.gf1); gfilt_default(&P.gr.gf2); g_bpm = 120.0f; sq_default(); }
 static void pr_init(void) { pr_base(); P.fenvmod = 0.0f; }   /* (the filter envelope, its decay and drive have no control any more: a new sound starts without them) */
 static void pr_acid(void)
 {
@@ -1110,6 +1112,7 @@ static int sym_arg_of(const page_t *g)
     case SY_CCMAP: return ccmap_arg();
     case SY_MACRO: { int k, j, h = 0; for (k = 0; k < 4; k++) { h = h * 131 + (int)(P.macro[k] * 100.0f); for (j = 0; j < 4; j++) h = h * 7 + P.mx[MS_M1 + k][j].dest; } return h & 0x7fffffff; }
     case SY_GRAIN: return ((int)P.gr.size * 37 + (int)(P.gr.overlap * 100.0f)) & 0x7fffffff;
+    case SY_SEQ: { int k; uint32_t h = (uint32_t)(SQ.len * 31 + sq_pos * 7 + sq_sel * 3 + sq_rec); for (k = 0; k < SQ_N; k++) h = h * 131u + (uint32_t)(uint8_t)SQ.st[k].note * 3u + SQ.st[k].fl; return (int)(h & 0x7fffffffu); }
     case SY_SAMPLE: return smp_index(P.gsmp) * 7919 + (int)(P.gr.pos * 1000.0f) * 3 + (int)(P.gr.scan * 100.0f);
     default: return 0;
     }
@@ -1122,7 +1125,8 @@ static void sym_macro(int x, int y, int w, int h, int a);
 static int ccmap_arg(void);
 static int save_arg(void);
 static void sym_sample(int x, int y, int w, int h, int a);
-static void (*const SYM_FN[])(int, int, int, int, int) = {sym_text, sym_wave, sym_wave, sym_routing, sym_routing, sym_fx, sym_lfo1, sym_lfo2, sym_env, sym_mtx, sym_mod, sym_grain, sym_text, sym_save, sym_midi, sym_ccmap, sym_macro, sym_sample};
+static void sym_seq(int x, int y, int w, int h, int a);
+static void (*const SYM_FN[])(int, int, int, int, int) = {sym_text, sym_wave, sym_wave, sym_routing, sym_routing, sym_fx, sym_lfo1, sym_lfo2, sym_env, sym_mtx, sym_mod, sym_grain, sym_text, sym_save, sym_midi, sym_ccmap, sym_macro, sym_sample, sym_seq};
 
 /* ---- the widgets of the page on screen */
 typedef union { gui_knob_t k; gui_button_t b; gui_toggle_t t; } cellw_t;
@@ -1660,6 +1664,7 @@ static void pages_arrange(void)
         "ENV 1  AMP", "+ENV 1  CURVES", "ENV 2", "+ENV 2  CURVES",
         "LFO 1", "+LFO 1  B", "LFO 1  SHAPE", "+LFO 1  POINTS", "LFO 2", "+LFO 2  B", "LFO 2  SHAPE", "+LFO 2  POINTS",
         "MATRIX",
+        "ARP", "+ARP  B", "SEQ", "+STEP", "STEP  MORE",
         "EFFECTS", "_CHAIN", "FX 1", "_FX 1  B", "+FX 1  MORE", "FX 2", "_FX 2  B", "+FX 2  MORE", "EQ", "_EQ  B", "CLIPPER",
         "MACRO", "+AGE  MASTER", "VOICE", "+PLAY  CTRL", "MIDI", "+CC MAP"};
     int i, k, n = 0;
@@ -1685,35 +1690,74 @@ static void pages_arrange(void)
     }
 }
 
-/* ================================================================== the test pattern (PLAY) */
-typedef struct { int8_t note; uint8_t acc, slide; } pstep_t;
-static const pstep_t PAT[16] = {{0, 1, 0}, {0, 0, 0}, {12, 0, 1}, {0, 0, 0}, {3, 1, 0}, {-1, 0, 0}, {15, 0, 1}, {3, 0, 0},
-                                {7, 1, 0}, {0, 0, 0}, {10, 0, 1}, {12, 1, 1}, {0, 0, 0}, {-1, 0, 0}, {5, 0, 0}, {-2, 1, 1}};
-static int seq_on, seq_step, seq_note = -1;
-static float seq_t;                                   /* samples to the next step */
-static float seq_gate;
-static void seq_tick(int frames)
-{   /* called per audio block: steps of 1/16 at TEMPO, the gate half a step unless the next one slides */
-    float step = 44100.0f * 60.0f / g_bpm / 4.0f;
-    if (!seq_on) { if (seq_note >= 0) { synth_note_off_now(seq_note); seq_note = -1; } return; }
-    seq_t -= frames;
-    if (seq_note >= 0 && seq_gate > 0.0f) {
-        seq_gate -= (float)frames;
-        if (seq_gate <= 0.0f) { synth_note_off_now(seq_note); seq_note = -1; }
-    }
-    if (seq_t <= 0.0f) {
-        const pstep_t *s = &PAT[seq_step & 15], *nx = &PAT[(seq_step + 1) & 15];
-        int base = 36 + 12 * ui_oct;
-        seq_t += step;
-        if (s->note == -1 && !s->slide) { if (seq_note >= 0) { synth_note_off_now(seq_note); seq_note = -1; } }
-        else {
-            int n = base + s->note, prev = seq_note;
-            synth_note_on_now(n, s->acc ? 1.0f : 0.8f, s->acc, s->slide && prev >= 0);
-            if (prev >= 0 && prev != n) synth_note_off_now(prev);
-            seq_note = n;
-            seq_gate = nx->slide ? 0.0f : step * 0.5f;
-        }
-        seq_step++;
+/* ================================================================== the arpeggiator and the sequencer (fmx_seq.c) */
+static const char *const N_AMODE[AM_N] = {"UP", "DOWN", "UP-DOWN", "DOWN-UP", "RND ONCE"};
+static const char *const N_SQRATE[SQ_NRATE] = {"1/4", "1/6", "1/8", "1/12", "1/16", "1/24", "1/32", "1/48", "1/64"};
+static void pct_text(const par_t *p, char *b, int n) { snprintf(b, (size_t)n, "%d %%", (int)lrintf(par_get(p))); }
+static sqstep_t *sel_step(void) { int i = sq_sel; return &SQ.st[i < 0 ? 0 : i >= SQ_N ? SQ_N - 1 : i]; }
+static float st_sel_getf(const par_t *p) { return (float)(sq_sel + 1); }
+static void st_sel_setf(const par_t *p, float v) { sq_sel = (int)lrintf(v) - 1; ui_dirty_page = 1; }
+static float st_note_getf(const par_t *p) { return (float)sel_step()->note; }
+static void st_note_setf(const par_t *p, float v) { sel_step()->note = (int8_t)lrintf(v); }
+static void st_note_text(const par_t *p, char *b, int n)
+{
+    static const char *const NN[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+    int v = sel_step()->note;
+    if (v < 0) snprintf(b, (size_t)n, "REST"); else snprintf(b, (size_t)n, "%s%d", NN[v % 12], v / 12 - 1);
+}
+static float st_vel_getf(const par_t *p) { return (float)sel_step()->vel; }
+static void st_vel_setf(const par_t *p, float v) { sel_step()->vel = (uint8_t)lrintf(v); }
+static float st_gate_getf(const par_t *p) { return (float)sel_step()->gate; }
+static void st_gate_setf(const par_t *p, float v) { sel_step()->gate = (uint8_t)lrintf(v); }
+static int st_fl_geti(const par_t *p) { return (sel_step()->fl & (int)(intptr_t)p->ctx) != 0; }
+static void st_fl_seti(const par_t *p, int k) { sqstep_t *t = sel_step(); t->fl = (uint8_t)(k ? t->fl | (int)(intptr_t)p->ctx : t->fl & ~(int)(intptr_t)p->ctx); }
+static int sq_clear_geti(const par_t *p) { return 0; }
+static void sq_clear_seti(const par_t *p, int k)
+{
+    int i;
+    if (!k) return;
+    for (i = 0; i < SQ_N; i++) { SQ.st[i].note = -1; SQ.st[i].vel = 100; SQ.st[i].gate = 50; SQ.st[i].fl = 0; }
+    sq_sel = 0;
+    snprintf(ui_msg, sizeof ui_msg, "SEQ CLEARED"); ui_msg_until = plat_ms() + 1500u; ui_dirty_page = 1;
+}
+static void build_seq_pages(void)
+{
+    par_t *g, *sw, *pr, *len, *st, *nt, *vl, *gt, *cl, *sl, *ac, *st2;
+    g = pI("GATE", &SQ.a_gate, 0, 1, 150, U_PLAIN); g->text = pct_text;
+    addp("ARP", G_ARP, SY_TEXT, EN_BOTH, pB("ARP", &SQ.a_on), pE("MODE", &SQ.a_mode, N_AMODE, AM_N, 0), pE("RATE", &SQ.a_rate, N_SQRATE, SQ_NRATE, 0), g)->text = "ARPEGGIATOR";
+    sw = pI("SWING", &SQ.a_swing, 0, 50, 100, U_PLAIN); sw->text = pct_text;
+    pr = pI("PROB", &SQ.a_prob, 0, 0, 100, U_PLAIN); pr->text = pct_text;
+    addp("ARP  B", G_ARP, SY_TEXT, EN_BOTH, sw, pr, 0, 0)->text = "ARPEGGIATOR";
+    len = pI("LENGTH", &SQ.len, 0, 1, SQ_N, U_PLAIN);
+    sw = pI("SWING", &SQ.swing, 0, 50, 100, U_PLAIN); sw->text = pct_text;
+    cl = pB("CLEAR", 0); cl->geti = sq_clear_geti; cl->seti = sq_clear_seti;
+    addp("SEQ", G_SEQ, SY_SEQ, EN_BOTH, len, pE("RATE", &SQ.rate, N_SQRATE, SQ_NRATE, 0), sw, cl);
+    st = pI("STEP", 0, 0, 1, SQ_N, U_PLAIN); st->getf = st_sel_getf; st->setf = st_sel_setf; st->uionly = 1;
+    nt = pI("NOTE", 0, 0, -1, 127, U_PLAIN); nt->getf = st_note_getf; nt->setf = st_note_setf; nt->text = st_note_text;
+    vl = pI("VELOCITY", 0, 0, 1, 127, U_PLAIN); vl->getf = st_vel_getf; vl->setf = st_vel_setf;
+    gt = pI("GATE", 0, 0, 1, 150, U_PLAIN); gt->getf = st_gate_getf; gt->setf = st_gate_setf; gt->text = pct_text;
+    addp("STEP", G_SEQ, SY_SEQ, EN_BOTH, st, nt, vl, gt);
+    st2 = pI("STEP", 0, 0, 1, SQ_N, U_PLAIN); st2->getf = st_sel_getf; st2->setf = st_sel_setf; st2->uionly = 1;
+    sl = pB("SLIDE", 0); sl->geti = st_fl_geti; sl->seti = st_fl_seti; sl->ctx = (void *)(intptr_t)SF_SLIDE;
+    ac = pB("ACCENT", 0); ac->geti = st_fl_geti; ac->seti = st_fl_seti; ac->ctx = (void *)(intptr_t)SF_ACC;
+    addp("STEP  MORE", G_SEQ, SY_SEQ, EN_BOTH, st2, sl, ac, 0);
+}
+static void sym_seq(int x, int y, int w, int h, int a)
+{   /* the 32 steps, two rows of 16: a note lit (an accent brighter, a slide joined to the step before), a rest a dash;
+     * the step sounding marked under it, the one selected over it; past LENGTH, dim */
+    int k, cw = (w - 16) / 16, len = SQ.len, pos = sq_pos, sel = sq_sel;
+    if (!gfx_clip_hits(x, y, w, h)) return;
+    for (k = 0; k < SQ_N; k++) {
+        const sqstep_t *s = &SQ.st[k];
+        int cx = x + 8 + (k & 15) * cw, cy = y + h / 2 - 22 + (k >> 4) * 26, on = k < len;
+        uint16_t off = GUI_RGB(78, 78, 74), c = !on ? off : s->fl & SF_ACC ? GUI_INK : GUI_SYMBOL;
+        if (s->note >= 0) {
+            int bh = 4 + (int)s->vel * 10 / 127;
+            gfx_fill(cx + 1, cy + 14 - bh, cw - 3, bh, c);
+            if ((s->fl & SF_SLIDE) && (k & 15)) gfx_fill(cx - 2, cy + 8, 3, 2, c);
+        } else gfx_fill(cx + 1, cy + 12, cw - 3, 2, on ? GUI_INK_DIM : off);
+        if (k == pos) gfx_fill(cx + 1, cy + 17, cw - 3, 3, GUI_INK);
+        if (k == sel) gfx_fill(cx + 1, cy - 3, cw - 3, 2, sq_rec ? 0xF8A2 : GUI_INK);
     }
 }
 
@@ -1727,27 +1771,61 @@ static void ui_midi(void)
     uint8_t m[3];
     while (plat_midi_in(m)) {
         int st = m[0] & 0xf0;
+        if (m[0] == 0xf8) { iq_push(IQ_CLK, 0, 0, plat_midi_age()); continue; }   /* the MIDI clock: the sequencer and arpeggiator follow it */
+        if (m[0] == 0xfa) { iq_push(IQ_START, 0, 0, 0); continue; }
+        if (m[0] == 0xfb) { iq_push(IQ_CONT, 0, 0, 0); continue; }
+        if (m[0] == 0xfc) { iq_push(IQ_XSTOP, 0, 0, 0); continue; }
         if (m[0] >= 0xf0) continue;
         if (pr_ch && (m[0] & 15) != pr_ch - 1) continue;   /* another channel */
         if (st == 0xc0) { if (pr_prg && m[1] != ui_preset) preset_load(m[1]); continue; }
         if (st == 0xb0 && pr_pcc && m[1] == pr_pcc) { if (m[2] != ui_preset) preset_load(m[2]); continue; }
-        if (st == 0x90 && m[2]) { synth_note_on(m[1], (float)m[2] / 127.0f, m[2] >= 120, 0); midi_led = 255; }
-        else if (st == 0x80 || (st == 0x90 && !m[2])) synth_note_off(m[1]);
+        if (st == 0x90 && m[2]) { iq_push(IQ_ON, m[1], m[2], 0); midi_led = 255; }   /* (through the arpeggiator and the recorder: fmx_seq.c) */
+        else if (st == 0x80 || (st == 0x90 && !m[2])) iq_push(IQ_OFF, m[1], 0, 0);
         else if (st == 0xb0 && m[1] < 120 && map_cc(m[1], m[2])) ;
         else if (st == 0xb0 && m[1] == 1) P.mw = (float)m[2] / 127.0f;
-        else if (st == 0xb0 && (m[1] == 123 || m[1] == 120)) synth_all_off();
+        else if (st == 0xb0 && (m[1] == 123 || m[1] == 120)) iq_push(IQ_PANIC, 0, 0, 0);
         else if (st == 0xd0) P.at = (float)m[1] / 127.0f;
         else if (st == 0xa0) P.at = (float)m[2] / 127.0f;
     }
 }
 
+static void msg_show(const char *t) { snprintf(ui_msg, sizeof ui_msg, "%s", t); ui_msg_until = plat_ms() + 1500u; hdr_info(); }
 static void ui_buttons(void)
 {
-    uint32_t b = plat_buttons(), dn = b & ~btn_was, up = btn_was & ~b;
+    static uint32_t arp_t0, seq_t0;
+    static int arp_long, seq_long;
+    uint32_t b = plat_buttons(), dn = b & ~btn_was, up = btn_was & ~b, now = plat_ms();
     btn_was = b;
     if (dn & (1u << B_REC)) rec_turned = 0;
-    if ((up & (1u << B_REC)) && !rec_turned && learn_on) learn_forget();
+    if ((up & (1u << B_REC)) && !rec_turned) {
+        if (learn_on) learn_forget();
+        else {                                        /* REC alone: recording on or off (stopped: step by step; playing: live) */
+            sq_rec = !sq_rec;
+            msg_show(!sq_rec ? "REC OFF" : sq_play ? "REC LIVE" : "REC STEP");
+            if (sq_rec) { ui_edited = 1; gui_dirty(0, 0, GUI_W, HDR_DIRTY); }
+            ui_dirty_page = 1;
+        }
+    }
     if (dn & ~(1u << B_REC)) learn_on = 0;            /* another button: not waiting any more */
+    /* ARP: its pages; held half a second, the arpeggiator on or off */
+    if (dn & (1u << B_ARP)) { arp_t0 = now; arp_long = 0; }
+    if ((b & (1u << B_ARP)) && !arp_long && now - arp_t0 >= 500u) {
+        arp_long = 1; SQ.a_on = !SQ.a_on; msg_show(SQ.a_on ? "ARP ON" : "ARP OFF");
+        if (!ui_edited) { ui_edited = 1; gui_dirty(0, 0, GUI_W, HDR_DIRTY); }
+        ui_dirty_page = 1;
+    }
+    if ((up & (1u << B_ARP)) && !arp_long) group_go(G_ARP);
+#ifndef FMX_BENCH
+    /* SEQ: its pages (recording step by step: a rest); held, everything off (a stuck note, a runaway loop) */
+    if (dn & (1u << B_SEQ)) { seq_t0 = now; seq_long = 0; }
+    if ((b & (1u << B_SEQ)) && !seq_long && now - seq_t0 >= 600u) { seq_long = 1; iq_push(IQ_PANIC, 0, 0, 1); msg_show("ALL OFF"); }
+    if ((up & (1u << B_SEQ)) && !seq_long) {
+        if (sq_rec && !sq_play) { iq_push(IQ_REST, 0, 0, 0); msg_show("REST"); }
+        else group_go(G_SEQ);
+    }
+#else
+    (void)seq_t0; (void)seq_long;
+#endif
     if (!dn) return;
     if (dn & (1u << B_SAVE)) {
         if (ui_saving) save_store(); else save_open();
@@ -1760,15 +1838,12 @@ static void ui_buttons(void)
     if (dn & (1u << B_SCL)) group_go(G_FILT);
     if (dn & (1u << B_ENV)) group_go(G_ENV);
     if (dn & (1u << B_LFO)) group_go(G_LFO);
-    if (dn & (1u << B_ARP)) group_go(G_MTX);
     if (dn & (1u << B_FX)) group_go(G_FX);
     if (dn & (1u << B_GLO)) group_go(G_GLO);
     if (dn & (1u << B_HOME)) { ui_page = 0; while (!page_on(ui_page)) ui_page++; ui_row = 0; ui_sub = 0; ui_dirty_page = 1; }
-    if (dn & (1u << B_PLAY)) { seq_on = !seq_on; seq_step = 0; seq_t = 0.0f; }
+    if (dn & (1u << B_PLAY)) iq_push(sq_play ? IQ_STOP : IQ_PLAY, 0, 0, 0);
 #ifdef FMX_BENCH
     if (dn & (1u << B_SEQ)) { bn_view = !bn_view; if (bn_view) bn_show(); else ui_dirty_page = 1; }   /* (bench: the bench page) */
-#else
-    if (dn & (1u << B_SEQ)) { seq_on = 0; synth_all_off(); }   /* SEQ: everything off (a stuck note, a runaway loop) */
 #endif
 }
 
@@ -1833,9 +1908,11 @@ static void ui_encoders(void)
 
 static void ui_leds(void)
 {
-    static const int gb[G_N] = {B_EDIT, B_SCL, B_ENV, B_LFO, B_ARP, B_FX, B_GLO};
+    static const int gb[G_N] = {B_EDIT, B_SCL, B_ENV, B_LFO, B_ARP, B_FX, B_GLO, B_SEQ};
     uint32_t b = ui_saving ? 1u << B_SAVE : 1u << gb[pages[ui_page].group];
-    if (seq_on) b |= 1u << B_PLAY;
+    if (sq_play) b |= 1u << B_PLAY;
+    if (SQ.a_on) b |= 1u << B_ARP;
+    if (sq_rec) b |= 1u << B_REC;
     if (learn_on && ((plat_ms() >> 8) & 1)) b |= 1u << B_REC;   /* waiting for a CC: REC blinks */
     if (ui_oct < 0) b |= 1u << B_OCTDN;
     if (ui_oct > 0) b |= 1u << B_OCTUP;
@@ -1881,9 +1958,12 @@ static void bench_setup(int k)
 void ravel_start(void)
 {
     synth_init();
+    sq_default(); sq_reset();
+    g_clk = sq_clock;
     build_pages();
     build_extra_pages();
     build_ccmap_page();
+    build_seq_pages();
     pages_arrange();
     gui_light_init(&L_AMBER, GUI_AMBER);
     gui_light_init(&L_YELLOW, GUI_YELLOW);
@@ -1913,15 +1993,14 @@ static void keys_render(void)                       /* the panel's keys, read by
     int i;
     for (i = 0; i < NKEYS; i++)
         if (ch & (1u << i)) {
-            if (k & (1u << i)) { key_note[i] = 53 + i + 12 * ui_oct; synth_note_on_now(key_note[i], 1.0f, 0, 0); midi_led = 255; }
-            else synth_note_off_now(key_note[i]);
+            if (k & (1u << i)) { key_note[i] = 53 + i + 12 * ui_oct; sq_in_on(key_note[i], 127, 0); midi_led = 255; }
+            else sq_in_off(key_note[i]);
         }
     keys_was = k;
 }
 void rv_render(int32_t *out, int frames)
 {
     if (!g_hold) keys_render();
-    seq_tick(frames);
     FMX_FAR(synth_render)(out, frames);
 }
 
@@ -2022,7 +2101,7 @@ int fmx_preset_count(void) { return NTOTAL; }
 const char *fmx_preset_name_at(int i) { return preset_name(i); }
 void fmx_preset_load(int i) { preset_load(i); }
 int fmx_preset_factory(void) { return NPRESETS; }
-int fmx_playing(void) { return seq_on; }
+int fmx_playing(void) { return sq_play; }
 int fmx_voices(void) { return synth_voices_on(); }
 float fmx_peak(void) { return fx_peak; }
 const char *fmx_sound_text(void) { int n = sound_encode("", store_buf, (int)sizeof store_buf); store_buf[n > 0 ? n : 0] = 0; return store_buf; }   /* (for the tests) */

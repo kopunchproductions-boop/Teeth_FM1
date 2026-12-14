@@ -46,6 +46,9 @@ static int sound_encode(const char *name, char *b, int max)
     n = put_i(b, n, max, smp_index(P.gsmp));
     n = put_s(b, n, max, "\nbpm=");
     { union { float f; uint32_t u; } v = {g_bpm}; n = put_u(b, n, max, v.u, 1); }
+    for (k = 0; k < SQ_NI; k++) { n = put_s(b, n, max, "\n"); n = put_s(b, n, max, SQ_KEY[k]); n = put_s(b, n, max, "="); n = put_i(b, n, max, *SQ_INT[k]); }
+    n = put_s(b, n, max, "\nsq=");                  /* the steps: note, velocity, gate, flags, two hex digits each */
+    for (k = 0; k < SQ_N; k++) { const sqstep_t *t = &SQ.st[k]; n = put_u(b, n, max, (uint32_t)(uint8_t)t->note << 24 | (uint32_t)t->vel << 16 | (uint32_t)t->gate << 8 | t->fl, 1); }
     for (k = 0; k < FMX_NFIELDS; k++) {
         const fmx_field_t *f = &FMX_FIELDS[k];
         const uint8_t *p = (const uint8_t *)(f->chain ? (const void *)&C : (const void *)&P) + f->off;
@@ -78,6 +81,15 @@ static int sound_decode(const char *b, int len, char *name)
         if (eq >= le) continue;
         if (key_is("name", ln, eq)) { int i = 0; const char *s; for (s = eq + 1; s < le && i < NAME_LEN; s++) name[i++] = *s; name[i] = 0; continue; }
         if (key_is("sample", ln, eq)) { int k = get_int(eq + 1, le); P.gsmp = &SMPS[k < 0 || k >= FMX_NSMP ? 0 : k]; continue; }
+        if (key_is("sq", ln, eq)) {
+            const char *q = eq + 1; int k;
+            for (k = 0; k < SQ_N && q + 8 <= le; k++, q += 8) {
+                uint32_t v = get_hex(q, q + 8); sqstep_t *t = &SQ.st[k];
+                t->note = (int8_t)(uint8_t)(v >> 24); t->vel = (uint8_t)(v >> 16); t->gate = (uint8_t)(v >> 8); t->fl = (uint8_t)v;
+            }
+            continue;
+        }
+        { int k, hit = 0; for (k = 0; k < SQ_NI; k++) if (key_is(SQ_KEY[k], ln, eq)) { *SQ_INT[k] = get_int(eq + 1, le); hit = 1; break; } if (hit) continue; }
         if (key_is("bpm", ln, eq)) { union { uint32_t u; float f; } v = {get_hex(eq + 1, le)}; if (v.f >= 20.0f && v.f <= 300.0f) g_bpm = v.f; continue; }
         {
             int k, i;
@@ -94,6 +106,7 @@ static int sound_decode(const char *b, int len, char *name)
             }
         }
     }
+    sq_fix();
     return 0;
 }
 
