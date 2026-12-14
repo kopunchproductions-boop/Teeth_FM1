@@ -287,6 +287,9 @@ static inline __attribute__((always_inline)) float rnd01(void)
     rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
     return (float)(rng_state >> 8) * (1.0f / 16777216.0f);
 }
+/* floorf for the oscillators' phases (|x| far below 2^31): the same value, inline. A libm call on the PC, and the
+ * oscillator took seven or more a sample (with emit_crossings' two each call) */
+static inline __attribute__((always_inline)) float ffl(float x) { float t = (float)(int)x; return t > x ? t - 1.0f : t; }
 static inline __attribute__((always_inline)) float mtof(float n) { return 440.0f * exp2f((n - 69.0f) / 12.0f); }
 
 static FMX_HOT2 float wv(int wf, float p, float pw)      /* the naive wave at phase p in [0,1) */
@@ -325,7 +328,7 @@ static FMX_HOT void emit_crossings(bl_t *b, int wf, float pw, float q0, float q1
         float off = e ? pw : 0.0f;
         float jup = wf == W_SAW ? -2.0f : (e ? -2.0f : 2.0f);   /* a saw falls at the wrap; a pulse rises there, falls at pw */
         float qa = q0 - off, qb = q1 - off;
-        int fa = (int)floorf(qa), fb = (int)floorf(qb), k;
+        int fa = (int)ffl(qa), fb = (int)ffl(qb), k;
         if (fa == fb) continue;
         if (qb > qa) {
             for (k = fa + 1; k <= fb; k++) {
@@ -875,7 +878,7 @@ static inline __attribute__((always_inline)) void ross_step(chaos_t *c, double h
     c->x += h * (-my - mz); c->y += h * (mx + a * my); c->z += h * (b + mz * (mx - cc));
 }
 
-static FMX_HOT2 void chaos_reset(chaos_t *c, const patch_t *P)
+static void chaos_reset(chaos_t *c, const patch_t *P)   /* (from the flash: FMX_FAR from the render) */
 {
     int i;
     wzero_m(c, 0, sizeof *c);
@@ -893,7 +896,7 @@ static FMX_HOT2 void chaos_step(chaos_t *c, const patch_t *P)
     int i;
     chaos_eff_t E;
     chaos_eff(P, &E);
-    if (!c->init) chaos_reset(c, P);
+    if (!c->init) FMX_FAR(chaos_reset)(c, P);
     if (P->ch_mode == CH_FLOW) {
         double h = DLIT(5.85) * (double)E.rate / FS, cc = DLIT(2.5) + DLIT(4.0) * (double)E.chaos, amp = DLIT(1.6) * cc + DLIT(0.7);   /* amp: how far X and Y reach at this c */
         ross_step(c, h, cc);
@@ -1251,16 +1254,20 @@ static inline __attribute__((always_inline)) void keep_clean(const patch_t *P, f
 static FMX_HOT float osc_step(voice_t *v, const patch_t *P, float fs)
 {
     int n = P->uni < 1 ? 1 : P->uni > g_uni_cap ? g_uni_cap : P->uni, k;
-    float d1c = v->f / fs;                                      /* osc 1 at the note: the sync master */
-    float d2 = v->f * v->o2m / fs;
-    float dm = v->f * P->fmratio / fs, beta = P->fm;
+    float ifs = v->f / fs;                                      /* (one division a sample, not one for each phase) */
+    float d1c = ifs;                                            /* osc 1 at the note: the sync master */
+    float d2 = ifs * v->o2m;
+    float dm = ifs * P->fmratio, beta = P->fm;
     float o1, o2, sum = 0.0f, p2n, q2, tm = 0.0f, xs = 0.0f, pmn, mod, fmv, s2;
     int wrapped = 0;
     int xon = P->xm12 > 0.0f || P->xm21 > 0.0f;
     int sync_on = P->sync && !xon;                    /* a cross modulation turns the sync off */
     float c2 = P->xm12 * v->x1, c1 = P->xm21 * v->x2; /* the other oscillator's value from the step before */
 
-    v->pm += dm; v->pm -= floorf(v->pm);              /* the separate FM sine */
+    /* osc 2's waveform only when something hears it: its level, or a modulation or cross modulation that takes the waveform
+     * (its phase always runs, for the sync, the sine and a later turn up). Its steps and band-limiting were a fifth of a plain voice. */
+    int use2 = P->lvl2 != 0.0f || (P->modwave && (P->am > 0.0f || P->rm > 0.0f || (beta != 0.0f && P->fmsrc))) || (P->xm21 > 0.0f && P->xsrc);
+    if (beta != 0.0f && !P->fmsrc) { v->pm += dm; v->pm -= ffl(v->pm); }   /* the separate FM sine (only when it is the modulator) */
 
     /* osc 1's master phase: where it wraps in this sample */
     pmn = v->pms + d1c;
@@ -1271,20 +1278,23 @@ static FMX_HOT float osc_step(voice_t *v, const patch_t *P, float fs)
     p2n = v->p2 + d2;
     if (sync_on && wrapped) {
         float tA = 1.0f - tm, pevt = v->p2 + tA * d2, J;
-        emit_crossings(&v->b2, P->wf2, P->pw2, v->q2p, pevt, 0.0f, tA);
-        J = wv(P->wf2, 0.0f, P->pw2) - wv(P->wf2, pevt - floorf(pevt), P->pw2);
-        bl_step(&v->b2, J, tm);
         p2n = tm * d2; q2 = p2n;
-        emit_crossings(&v->b2, P->wf2, P->pw2, 0.0f, q2, tA, 1.0f);
+        if (use2) {
+            emit_crossings(&v->b2, P->wf2, P->pw2, v->q2p, pevt, 0.0f, tA);
+            J = wv(P->wf2, 0.0f, P->pw2) - wv(P->wf2, pevt - ffl(pevt), P->pw2);
+            bl_step(&v->b2, J, tm);
+            emit_crossings(&v->b2, P->wf2, P->pw2, 0.0f, q2, tA, 1.0f);
+        }
         v->p2 = p2n; v->q2p = q2;
     } else {
         float fl;
         q2 = p2n + c2;
-        emit_crossings(&v->b2, P->wf2, P->pw2, v->q2p, q2, 0.0f, 1.0f);
-        fl = floorf(p2n);
+        if (use2) emit_crossings(&v->b2, P->wf2, P->pw2, v->q2p, q2, 0.0f, 1.0f);
+        fl = ffl(p2n);
         v->p2 = p2n - fl; v->q2p = q2 - fl;
     }
-    o2 = bl_out(&v->b2, wv(P->wf2, q2 - floorf(q2), P->pw2));   /* one sample late, like osc 1's output */
+    if (use2) o2 = bl_out(&v->b2, wv(P->wf2, q2 - ffl(q2), P->pw2));   /* one sample late, like osc 1's output */
+    else { o2 = 0.0f; v->b2.prev = v->b2.cur = 0.0f; }
     {   /* osc 2's sine and the separate FM sine only when something reads them (two sines a sample for nothing, before) */
         int use_mod = P->am > 0.0f || P->rm > 0.0f || (beta != 0.0f && P->fmsrc);
         s2 = (use_mod && !P->modwave) || (P->xm21 > 0.0f && !P->xsrc) ? sinf(TWO_PI * q2) : 0.0f;
@@ -1302,15 +1312,15 @@ static FMX_HOT float osc_step(voice_t *v, const patch_t *P, float fs)
 
     /* osc 1: unison voices */
     for (k = 0; k < n; k++) {
-        float d1 = v->f * v->dtm[k] / fs;
+        float d1 = ifs * v->dtm[k];
         float pnew = v->p1[k] + d1, q0 = v->q1p[k], q1, ok, fl;
         float pold = v->p1[k];
         bl_t *b = &v->b1[k];
         q1 = pnew + beta * fmv + c1;
         emit_crossings(b, P->wf1, P->pw1, q0, q1, 0.0f, 1.0f);
-        fl = floorf(pnew);
+        fl = ffl(pnew);
         v->p1[k] = pnew - fl; v->q1p[k] = q1 - fl;
-        ok = bl_out(b, wv(P->wf1, q1 - floorf(q1), P->pw1));
+        ok = bl_out(b, wv(P->wf1, q1 - ffl(q1), P->pw1));
         if (kc > 0.0f) {                              /* the output is one sample late: its phase is the one before this step */
             float sn = sinf(TWO_PI * pold), cs = cosf(TWO_PI * pold), *kq = v->keep[k];
             kq[0] += kc * (2.0f * ok * sn - kq[0]); kq[1] += kc * (kq[0] - kq[1]);
@@ -2051,7 +2061,7 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
             int par = P->route == RT_PARALLEL, dp = P->distpos == DP_MID && par ? DP_PRE : P->distpos;
             if (P->noise > 0.0f) { nz = P->noise * noise_gen(v, P->noisetype); x += (1.0f - P->baln) * nz; B += P->baln * nz; }
             if (P->pre_d > 0.0f) { x *= v->pre; B *= v->pre; v->pre *= expf(-4.6f / (P->pre_d * FS)); }   /* -40 dB after PRE_D seconds */
-            filt_from_patch(&f1, P);
+            if (P->ftype != F_OFF) filt_from_patch(&f1, P); else f1.type = F_OFF;   /* (filter 1 off: only its type is read) */
             if (P->dist != D_OFF && dp == DP_PRE) {
                 float d = dist_proc(P, &v->os, x + B), g = 0.0f;
                 if (P->bal1 > 0.0f || P->bal2 > 0.0f || P->baln > 0.0f) {   /* the share for filter 2: the balances by the sources' levels */
@@ -4264,11 +4274,21 @@ static inline FMX_HOT2 short dl_q(float v)
 }
 typedef struct { float tl, tr, fb, cross, damp, hp, sat, wob, wobrate, flut, flutrate, mix; int ppbal; } delay_p;   /* ppbal: even out a ping-pong's sides */
 typedef struct { int n, w; float tsm[2], lp[2], hpl[2], ph1, ph2; int cr; float al, ah, mv, md, lfb, lcr, ppk; short buf[]; } delay_t;   /* cr, al, ah, mv, md: the filters and the wobble at the control rate */   /* buf: n samples a side, left then right */
+/* the effects' states: on the FM-1 from their slot's own end of the arena (fmx_libc.c, fmx_slot_calloc), freed all at once
+ * when the slot's effect changes; elsewhere the heap */
+#ifdef FMX_ARENA
+void *fmx_slot_calloc(int k, size_t n);
+void fmx_slot_reset(int k);
+static int g_fx_side;                                /* the slot taking its state now (0, 1) */
+#define FX_CALLOC(n, sz) fmx_slot_calloc(g_fx_side, (size_t)(n) * (size_t)(sz))
+#else
+#define FX_CALLOC(n, sz) calloc((n), (sz))
+#endif
 static delay_t *delay_new(void)
 {
     int n;
     for (n = DLMAX; n >= 4096; n >>= 1) {
-        delay_t *dl = calloc(1, sizeof *dl + 2u * (size_t)n * sizeof(short));
+        delay_t *dl = FX_CALLOC(1, sizeof *dl + 2u * (size_t)n * sizeof(short));
         if (dl) { dl->n = n; return dl; }
     }
     return 0;
@@ -5365,6 +5385,9 @@ typedef struct {
     chorus_t *ch; delay_t *dl; reverb_t *rv; disperser_t *dp[2]; ott_t *ot;
 } fxslot_t;
 typedef struct { fxslot_t fx[2]; eq_t eq; clip_t clip; float lat[3][2][OTT_LA]; int li; bq_s ap[3][2][2]; } chain_t;
+#ifdef FMX_ARENA
+static const fxslot_t *g_fx_slot2;                   /* the synth's second slot (set with the chain): its state from the arena's top */
+#endif
 
 static void fxslot_default(fxslot_p *p)
 {
@@ -5395,19 +5418,27 @@ static inline __attribute__((always_inline)) void chain_order(int idx, int out[4
         n--;
     }
 }
+/* the same orders packed two bits a module (the first lowest), for the chain's sample loop: chain_order's divisions and shifts
+ * were about 150 instructions a sample on the second core (test 7 bench) */
+static const uint8_t CHAIN_ORD[24] = {228, 180, 216, 120, 156, 108, 225, 177, 201, 57, 141, 45, 210, 114, 198, 54, 78, 30, 147, 99, 135, 39, 75, 27};
 static FMX_HOT2 int fxslot_latency(const fxslot_p *p) { return p->type == FX_OTT ? OTT_LA : 0; }
 
 static void fxslot_new(fxslot_t *s, const fxslot_p *p)   /* a new effect in the slot: its own fresh state */
 {
+#ifdef FMX_ARENA
+    g_fx_side = s == g_fx_slot2;
+    fmx_slot_reset(g_fx_side);                       /* (the slot's old state, all of it, gone at once) */
+#else
     free(s->ch); free(s->dl); free(s->rv); free(s->dp[0]); free(s->dp[1]); free(s->ot);
+#endif
     memset(s, 0, sizeof *s);
     s->type = p->type;
     switch (p->type) {
-    case FX_CHORUS: s->ch = calloc(1, sizeof *s->ch); break;
+    case FX_CHORUS: s->ch = FX_CALLOC(1, sizeof *s->ch); break;
     case FX_DELAY: s->dl = delay_new(); break;
-    case FX_REVERB: s->rv = calloc(1, sizeof *s->rv); break;
-    case FX_DISPERSER: s->dp[0] = calloc(1, sizeof *s->dp[0]); s->dp[1] = calloc(1, sizeof *s->dp[1]); break;
-    case FX_OTT: s->ot = calloc(1, sizeof *s->ot); break;
+    case FX_REVERB: s->rv = FX_CALLOC(1, sizeof *s->rv); break;
+    case FX_DISPERSER: s->dp[0] = FX_CALLOC(1, sizeof *s->dp[0]); s->dp[1] = FX_CALLOC(1, sizeof *s->dp[1]); break;
+    case FX_OTT: s->ot = FX_CALLOC(1, sizeof *s->ot); break;
     }
 }
 static FMX_HOT void fxslot_run(fxslot_t *s, const fxslot_p *p, float inl, float inr, float *outl, float *outr)
@@ -5452,11 +5483,11 @@ static inline FMX_HOT2 float lat_line(chain_t *c, int k, int ch, float x, int d)
 
 static FMX_HOT void chain_proc(chain_t *c, const chain_p *p, float inl, float inr, float *outl, float *outr)
 {
-    int ord[4], i, done_fx = 0;
+    int i, done_fx = 0;
+    unsigned oc = CHAIN_ORD[(unsigned)p->order < 24u ? p->order : p->order < 0 ? 0 : 23];
     float l = inl, r = inr;
-    chain_order(p->order, ord);
-    for (i = 0; i < 4; i++) {
-        int m = ord[i];
+    for (i = 0; i < 4; i++, oc >>= 2) {
+        int m = (int)(oc & 3u);
         if (m == MOD_EQ) { if (p->eq_on) eq_proc(&c->eq, &p->eq, l, r, &l, &r); }
         else if (m == MOD_CLIP) { if (p->clip_on) clip_proc(&c->clip, &p->clip, l, r, &l, &r); }
         else if (p->route == FXR_SERIAL) { int k = m == MOD_FX1 ? 0 : 1; fxslot_run(&c->fx[k], &p->fx[k], l, r, &l, &r); }

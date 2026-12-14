@@ -31,6 +31,7 @@ static int g_vlim = NV;                     /* the voices allowed now */
 static int g_settle;                        /* samples before the guard takes another step */
 static int g_backoff;                       /* the guard's overloads since the sound was loaded (8 at most): the room it waits for grows */
 static float g_load, g_lavg;                /* the last render's share of its time, and its recent average */
+static float g_lprev;                       /* the render's before it */
 static uint32_t g_since_on = 0xffffffu;     /* samples since the last note started (its set-up and attack cost more for a while) */
 static uint32_t g_calm;                     /* samples rendered under 60 % since the last cut */
 static unsigned v_age;
@@ -40,12 +41,13 @@ static gsample_t SMPS[FMX_NSMP];                     /* the granular samples: 16
 #define smp_voice SMPS[0]
 #define smp_pad SMPS[FMX_NSMP > 1 ? 1 : 0]
 static int smp_index(const gsample_t *g) { int k = (int)(g - SMPS); return k >= 0 && k < FMX_NSMP ? k : 0; }
-static int held[32], nheld;                 /* MONO: the notes held, oldest first */
+static int held[32], nheld;                 /* the notes held, oldest first (MONO goes back to them; POLY gives them a voice again) */
+static float heldv[32];                     /* (their velocities) */
 static float fx_peak, fx_load;              /* the output's peak (for the meter), and a mark of activity */
 
 static inline __attribute__((always_inline)) int voice_note(const voice_t *v) { return v->evid; }
 
-static FMX_HOT2 void synth_all_off_r(void)
+static void synth_all_off_r(void)                  /* (from the flash: FMX_FAR; seldom) */
 {
     int k;
     for (k = 0; k < NV; k++) if (VS[k].stage && VS[k].stage != 3) voice_release(&VS[k]);
@@ -78,7 +80,9 @@ static void synth_hard_reset_do(void)       /* a new sound: everything starts cl
     int k;
     memset(VS, 0, sizeof VS);
     for (k = 0; k < NV; k++) VS[k].core = k & 1;      /* the voices alternate between the cores (a free voice is taken lowest first) */
+#ifndef FMX_ARENA                                     /* (on the FM-1 the states are the slots' own: fmx_heap_release below) */
     for (k = 0; k < 2; k++) { fxslot_t *s = &CH->fx[k]; free(s->ch); free(s->dl); free(s->rv); free(s->dp[0]); free(s->dp[1]); free(s->ot); }
+#endif
     memset(CH, 0, sizeof *CH);
 #ifdef FMX_ARENA
     fmx_heap_release();                                /* (every effect's state is free: the arena whole again, see fmx_libc.c) */
@@ -94,7 +98,7 @@ static void synth_hard_reset_do(void)       /* a new sound: everything starts cl
 static FMX_HOT2 void held_remove(int note)
 {
     int i, j;
-    for (i = 0; i < nheld; i++) if (held[i] == note) { for (j = i; j + 1 < nheld; j++) held[j] = held[j + 1]; nheld--; i--; }
+    for (i = 0; i < nheld; i++) if (held[i] == note) { for (j = i; j + 1 < nheld; j++) { held[j] = held[j + 1]; heldv[j] = heldv[j + 1]; } nheld--; i--; }
 }
 
 /* a note: velocity 0..1, accent 0/1, slide (a pattern's own glide, mono) */
@@ -121,7 +125,7 @@ static FMX_HOT2 void synth_note_on_r(int note, float vel, int accent, int slide)
         voice_t *m = &VS[0];
         float from = m->f;
         held_remove(note);
-        if (nheld < 32) held[nheld++] = note;
+        if (nheld < 32) { heldv[nheld] = vel; held[nheld++] = note; }
         if (m->e1.gate && (P.legato || slide)) {              /* a held note: glide into the new one, nothing restarts */
             voice_glide(m, &P, from, f, slide ? P.slide : P.glide);
             m->acc = na;
@@ -135,6 +139,8 @@ static FMX_HOT2 void synth_note_on_r(int note, float vel, int accent, int slide)
         int pick = -1;
         unsigned oldest = 0xffffffffu;
         int on = 0;
+        held_remove(note);
+        if (nheld < 32) { heldv[nheld] = vel; held[nheld++] = note; }
         for (k = 0; k < NV; k++) on += VS[k].stage != 0;
         if (on < g_vlim) for (k = 0; k < NV; k++) if (VS[k].stage == 0) { pick = k; break; }   /* a free voice (its core is chosen below) */
         /* no free voice: one in its release (the quietest by its envelope), else the oldest held */
@@ -151,6 +157,18 @@ static FMX_HOT2 void synth_note_on_r(int note, float vel, int accent, int slide)
 static void synth_note_on(int note, float vel, int accent, int slide) { ev_push(EV_ON, note, vel, accent, slide); }   /* (from the UI: queued) */
 static void synth_note_on_now(int note, float vel, int accent, int slide) { FMX_FAR(synth_note_on_r)(note, vel, accent, slide); }   /* (from the render: at once) */
 
+/* A key still held whose voice was taken (more keys than voices, or fewer voices allowed by the guard) gets one again when a
+ * key is let go, the latest such key first: the voice just let go, or a free one (test 6: three keys on FM GROWL, two
+ * sounding, and letting one of those go left one). (From the flash: FMX_FAR.) */
+static void note_return(void)
+{
+    int k;
+    for (k = nheld - 1; k >= 0; k--) {
+        int j, has = 0;
+        for (j = 0; j < NV; j++) if (VS[j].stage && VS[j].stage != 3 && voice_note(&VS[j]) == held[k]) { has = 1; break; }
+        if (!has) { FMX_FAR(synth_note_on_r)(held[k], heldv[k], 0, 0); break; }
+    }
+}
 static FMX_HOT2 void synth_note_off_r(int note)
 {
     int k;
@@ -168,8 +186,10 @@ static FMX_HOT2 void synth_note_off_r(int note)
         }
         return;
     }
+    held_remove(note);
     for (k = 0; k < NV; k++)
         if (VS[k].stage && VS[k].stage != 3 && voice_note(&VS[k]) == note) voice_release(&VS[k]);
+    if (nheld > 0) FMX_FAR(note_return)();
 }
 static void synth_note_off(int note) { ev_push(EV_OFF, note, 0.0f, 0, 0); }
 static void synth_note_off_now(int note) { FMX_FAR(synth_note_off_r)(note); }
@@ -210,6 +230,7 @@ static void synth_init(void)
     CH = calloc(1, sizeof *CH);
 #ifdef FMX_ARENA
     fmx_heap_mark();                                   /* (the chain stays; above it, the effects' states come and go) */
+    g_fx_slot2 = &CH->fx[1];
 #endif
     { int k; for (k = 0; k < NV; k++) VS[k].core = k & 1; }
     patch_default(&P);
@@ -419,12 +440,13 @@ static FMX_HOT void synth_render(int32_t *out, int frames)
         const nev_t *e = &evq[evr & 63u];
         if (e->type == EV_ON) synth_note_on_r(e->note, e->vel, e->acc, e->slide);
         else if (e->type == EV_OFF) synth_note_off_r(e->note);
-        else synth_all_off_r();
+        else FMX_FAR(synth_all_off_r)();
         evr = evr + 1u;
     }
     synth_render_(out, frames);
     dt = FMX_FAR(plat_par_cycles)() - t;
     if (!t && !dt) return;                          /* (no cycle count here: no guard) */
+    g_lprev = g_load;
     g_load = (float)dt / ((float)frames * ((float)FMX_FAR(plat_cycles_hz)() / 44100.0f));
     g_lavg += 0.15f * (g_load - g_lavg);            /* (over about seven renders, 40 ms: one busy render, a note starting, is not a trend) */
     for (k = 0; k < NV; k++) on += VS[k].stage != 0;
@@ -440,13 +462,16 @@ static FMX_HOT void synth_render(int32_t *out, int frames)
      * one just played), and with nothing left to give and the load still past it, the effects pass the dry sound until there
      * is room (an overloaded FM-1 stops reading its keys and redrawing, then resets). */
     if (g_load > 1.4f || g_lavg > 0.85f) {
+        /* lasting: this render and the one before both heavy, and the average too. An effect switched on (its memory, its
+         * coefficients) or a note starting is one slow render: test 6 bypassed every effect on it, with no note playing */
+        int lasting = g_lavg > 0.85f && g_load > 0.9f && g_lprev > 0.9f;
         g_calm = 0;
         if (g_settle <= 0 || g_load > 1.8f) {
             g_lavg = 0.75f; g_settle = 1764;
             if (g_backoff < 3) g_backoff++;          /* (each time, the room has to last a little longer before anything comes back) */
             /* Only cheaper in the 100 ms after a note starts: its set-up is a passing cost, and test 6 cut a voice or
              * bypassed the effects on it (a reverb that came in a second after each note). A load that lasts past it is real. */
-            if (!FMX_FAR(guard_relieve)(on) && g_since_on > 4410u) {
+            if (!FMX_FAR(guard_relieve)(on) && lasting && g_since_on > 4410u) {
                 if (on > 1) { g_vlim = on - 1; guard_cut(); }
                 else g_fx_off = 1;
             }
@@ -493,10 +518,14 @@ static FMX_HOT void synth_render_(int32_t *out, int frames)
         q_stale = 3; g_lfoblk++;                    /* the routed patch copies and the LFOs' point order: anew once a block */
         mx_prepare(&P);                             /* the matrix list and AGE's depths, before either core needs them */
         lfo_shape_c(&P.lfo[0], 0.0f); lfo_shape_c(&P.lfo[1], 0.0f);   /* (the point order, filled here, only read by the voices) */
-        for (i = 0; i < n; i++) {
+        if (P.age > 0.0f) for (i = 0; i < n; i++) {
             g_time += FMX_DT;
             chaos_step(&g_ch, &P);
             ch_v[i][0] = g_cx; ch_v[i][1] = g_cy; ch_v[i][2] = g_cz; ch_v[i][3] = g_lfomul;
+        } else {                                    /* AGE 0: nothing reads the chaos (its depths are all 0, the tape is off), so it */
+            g_cx = g_cy = g_cz = 0.0f; g_lfomul = 1.0f;   /* waits where it is: 10 % of a core for nothing on the FM-1 (test 7 bench) */
+            g_chx0.cx = g_chx0.cy = g_chx0.cz = 0.0f; g_chx0.lm = 1.0f;
+            for (i = 0; i < n; i++) { g_time += FMX_DT; ch_v[i][0] = ch_v[i][1] = ch_v[i][2] = 0.0f; ch_v[i][3] = 1.0f; }
         }
         vblk_n = n; fx_out = out;
 #ifdef FMX_FM1

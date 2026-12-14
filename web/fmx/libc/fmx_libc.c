@@ -51,6 +51,7 @@ int memcmp(const void *a, const void *b, unsigned long n)
 #ifdef FMX_ARENA                                     /* the FM-1: a fixed arena (in the RAM pool) */
 static uint8_t fmx_arena[FMX_ARENA] __attribute__((aligned(16)));
 static uintptr_t heap_top;
+static uintptr_t heap_mark;                          /* (see fmx_heap_mark) */
 size_t fmx_arena_used(void) { return heap_top ? heap_top - (uintptr_t)fmx_arena : 0; }
 #else
 extern unsigned char __heap_base;
@@ -63,6 +64,9 @@ void *malloc(size_t n)
 {
     blk_t **pp, *b;
     size_t need = (n + 15u) & ~(size_t)15u;
+#ifdef FMX_ARENA
+    if (heap_mark) return 0;                         /* past the mark only the effects take memory, from their own ends (fmx_slot_calloc) */
+#endif
     for (pp = &free_list; *pp; pp = &(*pp)->next)
         if ((*pp)->size >= need && (*pp)->size <= need * 2u + 64u) { b = *pp; *pp = b->next; return (uint8_t *)b + HDR; }
 #ifdef FMX_ARENA
@@ -92,9 +96,26 @@ void free(void *p)
  * freed (a new sound), the arena goes back to the mark in one piece: the free list does not join neighbours, so changing
  * between sounds with a delay (128 KB), a reverb (90 KB) and a chorus (32 KB) left it in pieces none of which fitted, and an
  * effect then played dry */
-static uintptr_t heap_mark;
-void fmx_heap_mark(void) { heap_mark = heap_top ? heap_top : (uintptr_t)fmx_arena; }
-void fmx_heap_release(void) { if (heap_mark) { heap_top = heap_mark; free_list = 0; } }
+/* Test 7: still in pieces within a sound. Slot 1 a chorus (32 KB), slot 2 a delay (128 KB) above it, slot 1 turned to a reverb
+ * (90 KB): the chorus's block too small, the room above the delay too, and the reverb played dry until the next sound. Now each
+ * slot has its own end of what lies past the mark, slot 1 the bottom, slot 2 the top, and takes its state from there anew each
+ * time its effect changes: the two meet only when both states together do not fit. */
+static uintptr_t slot_end[2];                        /* slot 1: where its state ends (it grows up); slot 2: where its starts (down) */
+static void slots_reset(void) { slot_end[0] = heap_mark; slot_end[1] = (uintptr_t)fmx_arena + FMX_ARENA; }
+void fmx_heap_mark(void) { heap_mark = heap_top ? heap_top : (uintptr_t)fmx_arena; slots_reset(); }
+void fmx_heap_release(void) { if (heap_mark) { heap_top = heap_mark; free_list = 0; slots_reset(); } }
+void fmx_slot_reset(int k) { if (heap_mark) { if (k) slot_end[1] = (uintptr_t)fmx_arena + FMX_ARENA; else slot_end[0] = heap_mark; } }
+void *fmx_slot_calloc(int k, size_t n)
+{
+    size_t need = HDR + ((n + 15u) & ~(size_t)15u);
+    uint8_t *p;
+    if (!heap_mark || slot_end[1] - slot_end[0] < need) return 0;
+    if (k) { slot_end[1] -= need; p = (uint8_t *)slot_end[1]; }
+    else { p = (uint8_t *)slot_end[0]; slot_end[0] += need; }
+    ((blk_t *)p)->size = need - HDR;                 /* (a header as malloc's, so a free() of it is harmless: the list is not read past the mark) */
+    memset(p + HDR, 0, n);
+    return p + HDR;
+}
 #endif
 void *calloc(size_t a, size_t b)
 {
