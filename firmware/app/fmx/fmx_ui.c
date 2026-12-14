@@ -1271,9 +1271,10 @@ static void bn_draw(gui_widget_t *w)
         bn_mod(0, "M OPEN", BM_MO); bn_mod(1, "M ENV2", BM_E2); bn_mod(2, "M LFO", BM_LF); bn_mod(3, "M MATRIX", BM_MX);
         bn_pc(a, m); snprintf(b, sizeof b, "%u", bn_ns[BM_MO] ? (unsigned)(m / bn_ns[BM_MO]) : 0u); bn_row(4, "M ALL", a, b);
     } else if (bn_scr == 4) {                         /* the processor (bn_calibrate): cycles a step */
-        static const char *const nm[7] = {"ADD", "MUL", "COMPARE", "INT+FLOAT", "FLOAT+INT", "ADD+FMIN", "INT COMPARE"};
+        static const char *const nm[7] = {"LOOP", "ADD", "MUL", "FMIN", "F SELECT", "I SELECT", "I>F>I"};
         int k;
-        for (k = 0; k < 7; k++) { snprintf(b, sizeof b, "%u", (unsigned)bn_cal[k]); bn_row(k, nm[k], 0, b); }
+        snprintf(b, sizeof b, "%u", (unsigned)bn_cal[0]); bn_row(0, nm[0], 0, b);
+        for (k = 1; k < 7; k++) { snprintf(b, sizeof b, "%u.%u", (unsigned)bn_cal[k] / 10u, (unsigned)bn_cal[k] % 10u); bn_row(k, nm[k], 0, b); }
     } else {
         bn_mod(0, "FX 1", BM_FX1); bn_mod(1, "FX 2", BM_FX2); bn_mod(2, "EQ+CLIP", BM_EQC);
     }

@@ -284,28 +284,44 @@ static volatile int fx_bad;                 /* the chain made a NaN: the sound i
 static uint32_t bn_c1;                      /* the second core's work this block */
 #endif
 #ifdef FMX_BENCH
-/* THE PROCESSOR'S OWN COSTS, again (bench: once at the start, the least of 8 tries, cycles a step of a chain of 64, each step
- * waiting on the last; shown on the bench page's fifth screen): an addition, a multiplication, a float compare that picks
- * one of two values (what fminf, a clamp, an if on a float are), an int to float, a float to int, an addition and fmin, an integer compare that picks one of two */
+/* THE PROCESSOR'S OWN COSTS, a third time (bench: once at the start, the least of 8 tries; the bench page's fifth screen).
+ * test12's and test13's chains were not what they seemed (their code, compiled): the 64 additions and multiplications were
+ * moved past the second clock read (so "1"), and the compare's chain held a multiplication and an addition as well. Here a
+ * K() after each step keeps it where it is and as it is (an empty asm that says the value was read and changed: no
+ * instruction), every chain is 4 steps a turn of the loop, and a loop with no work in it is taken off. Shown: LOOP, the
+ * cycles of a turn of that empty loop; then the cycles a step costs when the next one waits on it, in tenths: an addition,
+ * a multiplication, fmin, a pick of one of two by a float compare, the same by an integer compare, an int to float and
+ * back. */
+#define BN_K(v) __asm__ volatile("" : "+r"(v))
 static uint32_t bn_cal[7];
 static volatile float bn_vf[2] = {1.0001f, 0.9999f};
+static volatile int bn_vi = 7;
 static void bn_calibrate(void)
 {
     uint32_t t, b[7], k;
-    int r, i, n = 0;
-    float x, y = bn_vf[1], z = bn_vf[0];
+    int r, i, q, w;
+    float x, y, z;
     for (k = 0; k < 7; k++) b[k] = 0xffffffffu;
     for (r = 0; r < 8; r++) {
-        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) x = x + y; t = plat_cycles() - t; if (t < b[0]) b[0] = t; bn_vf[0] = x > 2000.0f ? 1.0001f : bn_vf[0];
-        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) x = x * y; t = plat_cycles() - t; if (t < b[1]) b[1] = t; bn_vf[0] = x > 2.0f ? 1.0001f : bn_vf[0];
-        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) x = x > z ? y : z + x * 1e-9f; t = plat_cycles() - t; if (t < b[2]) b[2] = t; bn_vf[0] = x > 2.0f ? 1.0001f : bn_vf[0];
-        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) { n = (int)x + n; x = (float)n * 1e-6f + y; } t = plat_cycles() - t; if (t < b[3]) b[3] = t;
-        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) { n += (int)(x * 3.0f); x = y + (float)(n & 1); } t = plat_cycles() - t; if (t < b[4]) b[4] = t;
-        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) x = __builtin_fminf(x + y, z); t = plat_cycles() - t; if (t < b[5]) b[5] = t; bn_vf[0] = x > 2000.0f ? 1.0001f : bn_vf[0];
-        { int q = n; t = plat_cycles(); for (i = 0; i < 64; i++) q = q > 40 ? q - 37 : q + 5; t = plat_cycles() - t; if (t < b[6]) b[6] = t; n += q; }
-        bn_vf[1] = (float)(n & 1) * 1e-9f + 0.9999f;
+        y = bn_vf[1]; z = bn_vf[0]; w = bn_vi;
+        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) { BN_K(x); } t = plat_cycles() - t; if (t < b[0]) b[0] = t; bn_vf[0] = x;
+        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) { x = x + y; BN_K(x); x = x + y; BN_K(x); x = x + y; BN_K(x); x = x + y; BN_K(x); }
+        t = plat_cycles() - t; if (t < b[1]) b[1] = t; bn_vf[0] = x;
+        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) { x = x * y; BN_K(x); x = x * y; BN_K(x); x = x * y; BN_K(x); x = x * y; BN_K(x); }
+        t = plat_cycles() - t; if (t < b[2]) b[2] = t; bn_vf[0] = x;
+        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) { x = __builtin_fminf(x, z); BN_K(x); x = __builtin_fminf(x, z); BN_K(x); x = __builtin_fminf(x, z); BN_K(x); x = __builtin_fminf(x, z); BN_K(x); }
+        t = plat_cycles() - t; if (t < b[3]) b[3] = t; bn_vf[0] = x;
+        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) { x = x > z ? y : x; BN_K(x); x = x > z ? y : x; BN_K(x); x = x > z ? y : x; BN_K(x); x = x > z ? y : x; BN_K(x); }
+        t = plat_cycles() - t; if (t < b[4]) b[4] = t; bn_vf[0] = x;
+        q = bn_vi; t = plat_cycles(); for (i = 0; i < 64; i++) { q = q > 40 ? w : q; BN_K(q); q = q > 40 ? w : q; BN_K(q); q = q > 40 ? w : q; BN_K(q); q = q > 40 ? w : q; BN_K(q); }
+        t = plat_cycles() - t; if (t < b[5]) b[5] = t; bn_vi = q;
+        q = bn_vi; t = plat_cycles(); for (i = 0; i < 64; i++) { x = (float)q; BN_K(x); q = (int)x; BN_K(q); x = (float)q; BN_K(x); q = (int)x; BN_K(q);
+                                                                 x = (float)q; BN_K(x); q = (int)x; BN_K(q); x = (float)q; BN_K(x); q = (int)x; BN_K(q); }
+        t = plat_cycles() - t; if (t < b[6]) b[6] = t; bn_vi = q;
     }
-    for (k = 0; k < 7; k++) bn_cal[k] = (b[k] + 32u) / 64u;
+    bn_cal[0] = (b[0] + 32u) / 64u;                                     /* LOOP: cycles a turn */
+    for (k = 1; k < 7; k++)                                             /* the rest: tenths of a cycle a step (4 steps a turn) */
+        bn_cal[k] = b[k] > b[0] ? ((b[k] - b[0]) * 10u + 128u) / 256u : 0u;
 }
 /* (test9c measured the processor's own costs once at the start, in cycles: a float division 12, a multiplication 1, expf 84;
  * code in the fast RAM, the pool and the flash alike; a load each address from the last 9, plain or main RAM. Taken out
