@@ -61,7 +61,7 @@ turn(K1, 10); turn(K3, 21); run(40); dump('midi_page'); for (let i = 0; i < 8; i
 m.web_midi(0xB0, 21, 6); run(40); ok(m.web_preset() === nf + 2, 'CC 21 on channel 1 (not ours): nothing');
 m.web_midi(0xB9, 21, 6); run(40); ok(m.web_preset() === 6, 'CC 21 = 6 on channel 10 -> ' + cstr(m.web_preset_name(m.web_preset())));
 m.web_midi(0xC9, 1, 0); run(40); ok(m.web_preset() === 1, 'program change 1 on channel 10 -> ' + cstr(m.web_preset_name(m.web_preset())));
-ok(m.rv_prefs_len() === 4, 'MIDI settings kept apart (' + m.rv_prefs_len() + ' B)');
+ok(m.rv_prefs_len() === 5, 'MIDI settings kept apart (' + m.rv_prefs_len() + ' B)');
 m.rv_boot(); run(100); m.web_midi(0xB0, 21, 3); run(40); ok(m.web_preset() !== 3, 'after a reboot channel 1 is still ignored'); m.web_midi(0xB9, 21, 3); run(40); ok(m.web_preset() === 3, 'and channel 10 CC 21 still picks the sound');
 
 // 6. LFO points: LFO 1 SHAPE, move point 2, add points

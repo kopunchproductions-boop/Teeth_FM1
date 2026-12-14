@@ -10,7 +10,7 @@
 #define FMX_NO_MEMFN
 #define FMX_NO_DOUBLE
 #ifndef FMX_ARENA
-#define FMX_ARENA (236u * 1024u)       /* the effects' state: a delay (128 KB), a reverb (90 KB) and the chain (7 KB) together */
+#define FMX_ARENA (230u * 1024u)       /* the effects' state: a delay (128 KB), a reverb (88 KB) and the chain (5 KB) together, and 9 KB to spare (test 9: 6 KB went to the code in the pool) */
 #endif
 #define FMX_RAMBSS __attribute__((section(".rv_ram_bss")))   /* state kept in the main RAM, outside the pool */
 #define FMX_HOT __attribute__((section(".fast_text")))      /* the busiest code, run from RAM (app.ld) */

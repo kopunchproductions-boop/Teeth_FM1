@@ -17,6 +17,10 @@
 #endif
 #ifdef FMX_BENCH
 static uint32_t bn_voice, bn_chain, bn_frames, bn_voice_s, bn_chain_s, bn_frames_s, bn_resets, bn_notes;
+static uint32_t bn_ms[BM_N], bn_ctr;               /* the modules' time (proto.c: bn_m), on one sample in 16, over the last half second */
+#define BN_S(c, i) (bn_s[c] = ((bn_ctr + (uint32_t)(i)) & 15u) == 0u)
+#else
+#define BN_S(c, i) ((void)0)
 #endif
 static patch_t P;                           /* the sound being played */
 static chain_p C;                           /* the effects chain */
@@ -283,6 +287,7 @@ static FMX_HOT void voices_run(int core)
     for (i = 0; i < n; i++) {
         float acc = 0.0f;
         X->cx = ch_v[i][0]; X->cy = ch_v[i][1]; X->cz = ch_v[i][2]; X->lm = ch_v[i][3];
+        BN_S(core, i);
         for (k = 0; k < NV; k++)
             if (VS[k].core != core) continue;
             else if (VS[k].stage) acc += voice_sample(&VS[k], &P);
@@ -339,9 +344,13 @@ static FMX_HOT void fx_run(void)                    /* the effects on the voices
     fx_mod();
     FMX_FAR(chain_flush)(CH);                                /* (the denormals: see fl_n) */
     for (i = 0; i < n; i++) { float *x = &fx_in[(r + i) & 127]; if (fabsf(*x) < 1e-15f) *x = 0.0f; }   /* (a voice's or the tape's last whisper: silence) */
+    /* nothing in the chain (no effect, no EQ, no clipper, none being taken away): the dry as it is, with no cost (test 8 bench:
+     * the empty chain was 10 % of the second core) */
+    int dry = !Cm.eq_on && !Cm.clip_on && Cm.fx[0].type == FX_OFF && Cm.fx[1].type == FX_OFF && CH->fx[0].type == FX_OFF && CH->fx[1].type == FX_OFF;
     for (i = 0; i < n; i++) {
         float l, r2, x = fx_in[(r + i) & 127];
-        chain_proc(CH, &Cm, x, x, &l, &r2);
+        BN_S(2, i);
+        if (dry) l = r2 = x; else chain_proc(CH, &Cm, x, x, &l, &r2);
         if (!(l == l) || !(r2 == r2)) { l = r2 = 0.0f; fx_bad = 1; }
         l = l > 1.0f ? 1.0f : l < -1.0f ? -1.0f : l;
         r2 = r2 > 1.0f ? 1.0f : r2 < -1.0f ? -1.0f : r2;
@@ -414,7 +423,12 @@ static int guard_relieve(int on)
 static void guard_restore(void)                     /* the other way: the voices first, then what was made cheaper, last taken first */
 {
     if (g_fx_off) g_fx_off = 0;
-    else if (g_vlim < NV) g_vlim++;
+    else if (g_vlim < NV) {
+        g_vlim++;
+        /* a key still held whose voice was cut gets it back, if a voice's cost fits in the room there is now (test 8: three keys
+         * on FM GROWL, one cut, and it stayed silent until a key was let go). Not when it would not fit: it would be cut again */
+        if (nheld > 0 && g_lavg + g_cvo * 44100.0f / (float)FMX_FAR(plat_cycles_hz)() < 0.8f) note_return();
+    }
     else if (g_disp_cap < DPN) g_disp_cap *= 2;
     else if (g_clip_cap < 4) g_clip_cap = 4;
     else if (g_uni_cap < NU) g_uni_cap++;
@@ -515,7 +529,7 @@ static FMX_HOT void synth_render_(int32_t *out, int frames)
     while (frames > 0) {
         int n = frames > 64 ? 64 : frames, i, par = 0;
         uint32_t t0 = BN_NOW();
-        q_stale = 3; g_lfoblk++;                    /* the routed patch copies and the LFOs' point order: anew once a block */
+        q_stale = 3; g_lfoblk++; g_eco = g_eco_req;   /* (ECO: the UI's setting, the same for both cores all the block) */                    /* the routed patch copies and the LFOs' point order: anew once a block */
         mx_prepare(&P);                             /* the matrix list and AGE's depths, before either core needs them */
         lfo_shape_c(&P.lfo[0], 0.0f); lfo_shape_c(&P.lfo[1], 0.0f);   /* (the point order, filled here, only read by the voices) */
         if (P.age > 0.0f) for (i = 0; i < n; i++) {
@@ -563,7 +577,11 @@ static FMX_HOT void synth_render_(int32_t *out, int frames)
         if (fx_pk > pk) pk = fx_pk;
 #ifdef FMX_BENCH
         bn_voice += BN_NOW() - t0; bn_chain += bn_c1; bn_frames += (uint32_t)n;
-        if (bn_frames >= 22050u) { bn_voice_s = bn_voice; bn_chain_s = bn_chain; bn_frames_s = bn_frames; bn_voice = bn_chain = bn_frames = 0; }
+        bn_ctr += (uint32_t)n;
+        if (bn_frames >= 22050u) {
+            bn_voice_s = bn_voice; bn_chain_s = bn_chain; bn_frames_s = bn_frames; bn_voice = bn_chain = bn_frames = 0;
+            for (i = 0; i < BM_N; i++) { bn_ms[i] = bn_m[0][i] + bn_m[1][i] + bn_m[2][i]; bn_m[0][i] = bn_m[1][i] = bn_m[2][i] = 0; }
+        }
 #else
         (void)t0;
 #endif

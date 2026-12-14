@@ -72,6 +72,25 @@ static inline __attribute__((always_inline)) float fmx_i(float a, float b) { ret
 #undef fmaxf
 #define fminf fmn_i
 #define fmaxf fmx_i
+/* bench builds (FMX_BENCH): where a voice's and the effects' time goes, module by module, on one sample in 16 (each mark reads
+ * the cycle counter: on every sample it would itself be a part of the load). [0] [1] the cores' voices, [2] the effects;
+ * each mark adds the time since the last one to a module. fmx_synth.c sets bn_s, sums and shows them (fmx_ui.c). */
+enum { BM_OSC, BM_FIL, BM_DIS, BM_MOD, BM_GR, BM_FX1, BM_FX2, BM_EQC, BM_N };
+#ifdef FMX_BENCH
+static uint32_t bn_m[3][BM_N], bn_t0[3];
+static int bn_s[3];
+static FMX_HOT2 __attribute__((noinline)) void bm_mark(int c, int k)   /* (one copy, in the pool: the fast RAM is full) */
+{
+    uint32_t t = FMX_FAR(plat_cycles)();
+    if (k >= 0) bn_m[c][k] += t - bn_t0[c];
+    bn_t0[c] = t;
+}
+#define BM_START(c) do { if (bn_s[c]) bm_mark(c, -1); } while (0)
+#define BM(c, k) do { if (bn_s[c]) bm_mark(c, k); } while (0)
+#else
+#define BM_START(c) ((void)0)
+#define BM(c, k) ((void)0)
+#endif
 /* tanh inline, as a Pade approximant (7, 6) held to +-1 (within 1e-4 of tanh everywhere, 1e-6 below 3): the saturations in
  * the filters and the shapers called the library's, an expf and a division, several times a sample and a voice */
 static FMX_HOT2 __attribute__((noinline)) float tanh_i(float x)   /* (one copy, in the pool: inlined at every use it did not fit) */
@@ -417,6 +436,14 @@ static int g_uni_cap = 5;                          /* unison voices at most (NU)
 static int g_clip_cap = 4;                         /* the clipper's oversampling at most (its 1X keeps the antiderivative's smoothing) */
 static int g_disp_cap = 32;                        /* the disperser's stages at most */
 static int g_fx_off;                               /* the last resort: the two effect slots pass the dry sound (EQ and CLIP go on) */
+/* ECO (the device's setting, GLOBAL -> MIDI; test 9): a lighter way to the same sounds, a little changed, for when the voices
+ * and the effects do not fit: the modulations (both envelopes, the LFOs, the matrix) every ECR samples (the amplifier's
+ * envelope on a ramp between, the rest held), the distortions at the base rate (no 2X), the reverb at half the rate (its
+ * tail without what is over 10 kHz), the disperser on the middle only (what differs between the sides passes dry). Off:
+ * the sound as it always was. */
+static int g_eco, g_eco_req;                       /* (the UI sets g_eco_req; each render block takes it, both cores alike) */
+#define ECR 4
+#define LFOM ((float)(g_eco ? ECR : 1))                /* the samples an LFO step stands for (only the voices step them) */
 static inline __attribute__((always_inline)) void hb_push(hb_t *h, float in) { h->p = (h->p + 31) & 31; h->x[h->p] = h->x[h->p + 32] = in; }
 typedef struct {
     hb_t u, d;
@@ -727,7 +754,7 @@ static FMX_HOT float dist_proc(const patch_t *P, os_t *os, float x)
         y = crush(os, P, x);
     } else if (!P->oversample) {
         y = shape(os, P, x, FS);
-    } else if (g_dos_off) {                             /* the guard's relief: at the base rate, delayed as the 2X would be; the */
+    } else if (g_dos_off || g_eco) {                    /* the guard's relief (and ECO): at the base rate, delayed as the 2X would be; the */
         float o;                                        /* filters' histories kept going, so the 2X comes back without a jump */
         y = shape(os, P, x, FS);
         if (P->dist == D_RECT) { o = y - os->dcx + 0.998f * os->dcy; os->dcx = y; os->dcy = o; y = o; }
@@ -1016,9 +1043,9 @@ static FMX_HOT float lfo_step_m(lfo_t *s, const lfo_p *l, float m)
         float ft = lfo_len(l->fadesync, l->fadediv, l->fademod, l->fade), g = 1.0f - s->age / ft;
         v *= g > 0.0f ? g : 0.0f;
     }
-    s->age += 1.0f / FS;
+    s->age += LFOM * (1.0f / FS);
     if (!s->done) {
-        s->ph += f / FS;
+        s->ph += LFOM * (f / FS);
         if (s->ph >= 1.0f) {
             if (l->envmode) { s->ph = 1.0f - 1e-7f; s->done = 1; }    /* one cycle, then hold at its end */
             else {
@@ -1031,7 +1058,7 @@ static FMX_HOT float lfo_step_m(lfo_t *s, const lfo_p *l, float m)
         static float k07;                             /* the 0.7 ms slew's coefficient, worked out once */
         float tau = 0.05f / f < 0.0007f ? 0.05f / f : 0.0007f, kk;
         if (!(k07 > 0.0f)) k07 = 1.0f - expf(-1.0f / (0.0007f * FS));
-        kk = tau == 0.0007f ? k07 : 1.0f - expf(-1.0f / (tau * FS));
+        kk = g_eco ? 1.0f - expf(-LFOM / (tau * FS)) : tau == 0.0007f ? k07 : 1.0f - expf(-1.0f / (tau * FS));
         if (s->first) { s->sm = v; s->first = 0; }
         s->sm += kk * (v - s->sm);
     }
@@ -1044,10 +1071,10 @@ static float lfo_step(lfo_t *s, const lfo_p *l) { return lfo_step_m(s, l, g_lfom
  * again from the shape's value then) */
 static inline FMX_HOT2 void lfo_tick(lfo_t *s, const lfo_p *l, float m)
 {
-    s->age += 1.0f / FS;
+    s->age += LFOM * (1.0f / FS);
     s->first = 1;
     if (!s->done) {
-        s->ph += lfo_hz_m(l, m) / FS;
+        s->ph += LFOM * (lfo_hz_m(l, m) / FS);
         if (s->ph >= 1.0f) {
             if (l->envmode) { s->ph = 1.0f - 1e-7f; s->done = 1; }
             else { s->ph -= floorf(s->ph); s->from = s->cur = s->held; s->held = lfo_rnd(s); s->prev = s->next; s->next = lfo_rnd(s); }
@@ -1102,6 +1129,8 @@ typedef struct {
     float mlast[NMD];                           /* the matrix's sums one sample before */
     float accs;                                 /* the accent as the amplifier sees it, slewed over 2 ms (a jump clicked) */
     float last, xf;                             /* the last output, and what is left of a stolen note's last value (a 2 ms fade, no step) */
+    float t1, t2, ampg, e1h, e1d;               /* ECO: the modulations' times and gain held, the amplifier's envelope and its ramp */
+    int mcr;                                    /* ECO: samples to the next modulation step */
 } voice_t;
 
 static void gvoice_on(gvoice_t *v, const gsample_t *s, const gran_p *p, float note, unsigned int seed);
@@ -1134,7 +1163,7 @@ static inline __attribute__((always_inline)) float mx_rnd(void) { g_mxrs ^= g_mx
 
 static void keep_clean(const patch_t *P, float *ka, float *kb);
 static inline __attribute__((always_inline)) float frac1(float x) { return x - floorf(x); }
-static FMX_HOT void voice_on(voice_t *v, const patch_t *P, float f, float acc)
+static FMX_HOT2 void voice_on(voice_t *v, const patch_t *P, float f, float acc)   /* (in the pool: once a note, and the fast RAM is full) */
 {
     int k;
     float xf = v->stage ? v->last + v->xf : 0.0f;     /* a voice still sounding is being stolen: carry its value over */
@@ -1925,7 +1954,7 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
     const patch_t *P = P0;
     float lv[2], cut = 0.0f, pit = 0.0f, pit2 = 0.0f, fmx = 0.0f, ampg = 1.0f, fsave = v->f;
     float *md = g_mdc[core], t1 = 1.0f, t2 = 1.0f, smod = 0.0f;
-    int k, j, routed, mxon = 0, gran = P0->engine == ENG_GRAN && P0->gsmp;
+    int k, j, routed, mxon = 0, gran = P0->engine == ENG_GRAN && P0->gsmp, ctl = 1;
     const float *ml = v->mlast;
     chaos_eff_t CE;
     if (gran != v->eng) {                             /* the engine changed under the note: its state is the other engine's; the note ends (2 ms fade) */
@@ -1933,16 +1962,28 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
         return v->xf;
     }
 
+    BM_START(core);
     if (mx_stale || P0 != mx_src) mx_prepare(P0);
     mxon = mx_on; CE = g_ce;
+    if (g_eco) { if (--v->mcr < 0) v->mcr = ECR - 1; else ctl = 0; }   /* ECO: the modulations on one sample in ECR */
     if (mxon) {
-        if (v->mxg != g_mxgen) { for (k = 0; k < NMD; k++) if (!mx_used[k]) v->mlast[k] = 0.0f; v->mxg = g_mxgen; }
-        t1 = e2z(4.0f * ml[MD_ENV1TIME]); t2 = e2z(4.0f * ml[MD_ENV2TIME]); smod = ml[MD_SUS];
+        if (v->mxg != g_mxgen) { for (k = 0; k < NMD; k++) if (!mx_used[k]) v->mlast[k] = 0.0f; v->mxg = g_mxgen; ctl = 1; }
+        if (ctl) { v->t1 = e2z(4.0f * ml[MD_ENV1TIME]); v->t2 = e2z(4.0f * ml[MD_ENV2TIME]); }
+        t1 = v->t1; t2 = v->t2; smod = ml[MD_SUS];
     }   /* the modulation's own settings: last sample's sums */
 
-    {
+    if (!ctl) {                                       /* ECO, between the steps: the matrix's sums as the last step left them */
+        if (mxon) {
+            for (j = 0; j < mx_dn; j++) md[mx_dl[j]] = MSPAN[mx_dl[j]] * v->mlast[mx_dl[j]];
+            ampg = v->ampg;
+            pit += md[MD_PITCH] + md[MD_PITCH1]; pit2 += md[MD_PITCH2] - md[MD_PITCH1];
+            cut += md[MD_CUT]; fmx += md[MD_FM];
+        }
+        pit += CE.pitch * 0.01f * X->cx;
+    } else {
         float chs = CE.sus * 0.70710678f * (X->cx + X->cz) + smod;   /* AGE and the matrix on both sustains */
-        e2 = env_step(&v->e2, P0->a2 * t2, P0->d2 * t2, P0->s2 + chs, P0->r2 * t2, P0->ca2, P0->cd2, P0->cr2, P0->loop2, 0);
+        float es = g_eco ? 1.0f / ECR : 1.0f;         /* (ECO: a step is ECR samples' worth) */
+        e2 = env_step(&v->e2, P0->a2 * t2 * es, P0->d2 * t2 * es, P0->s2 + chs, P0->r2 * t2 * es, P0->ca2, P0->cd2, P0->cr2, P0->loop2, 0);
         for (k = 0; k < 2; k++) {
             const lfo_p *l = &P0->lfo[k];
             float m = X->lm * (mxon ? e2z(8.0f * ml[k ? MD_LFO2RATE : MD_LFO1RATE]) : 1.0f);
@@ -1968,6 +2009,7 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
             if (mx_fx) for (j = 0; j < NFXD; j++) v->fxm[j] = md[MD_F1A + j];
             pit += md[MD_PITCH] + md[MD_PITCH1]; pit2 += md[MD_PITCH2] - md[MD_PITCH1];
             cut += md[MD_CUT]; fmx += md[MD_FM];
+            v->ampg = ampg;
         }
     }
     routed = cut != 0.0f || pit2 != 0.0f || fmx != 0.0f || CE.wave > 0.0f || mxon;
@@ -2024,6 +2066,7 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
         v->f *= powf(v->ft / v->f, 1.0f - expf(-3.0f / (v->gt * FS + 1.0f)));
         if (fabsf(v->f / v->ft - 1.0f) < 1e-4f) v->f = v->ft;
     }
+    BM(core, BM_MOD);
     if (gran) {   /* THE GRANULAR ENGINE: grains of the sample instead of the oscillators, through its own filters and distortion;
                    * grains are born as long as the voice sounds (ENV1 is its amplifier); the pitch modulation reaches the grains
                    * born from now on (each grain keeps the pitch it was born with) */
@@ -2032,6 +2075,7 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
         g->ratio = g->ratio0 * (v->f / v->ft) * (pit != 0.0f ? exp2f(pit / 12.0f) : 1.0f);
         x = gvoice_grains(g, P->gsmp, &P->gr, v->e1.seg != ES_IDLE);
         x = gran_filter(g, &P->gr, x);
+        BM(core, BM_GR);
     } else {
         if (--v->ocr < 0) {                           /* the oscillators' tunings, at the control rate (osc 2's on a ramp) */
             int n = P->uni < 1 ? 1 : P->uni > g_uni_cap ? g_uni_cap : P->uni;
@@ -2045,6 +2089,7 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
         if (pit != 0.0f) v->f *= exp2f(pit / 12.0f);  /* the pitch of both oscillators, for this sample only */
         x = osc_dec(v, P, os, 0, FS * (float)os);
         v->f = fsave;
+        BM(core, BM_OSC);
         v->o2m += v->o2d;
         {   /* THE FILTER SECTION. Two buses come in: A (to filter 1) and B (to filter 2), each source sent by its balance.
              * SERIAL:   A -> F1 -> (+ B) -> F2 -> out      (what is sent to filter 2 skips filter 1)
@@ -2063,7 +2108,8 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
             if (P->pre_d > 0.0f) { x *= v->pre; B *= v->pre; v->pre *= expf(-4.6f / (P->pre_d * FS)); }   /* -40 dB after PRE_D seconds */
             if (P->ftype != F_OFF) filt_from_patch(&f1, P); else f1.type = F_OFF;   /* (filter 1 off: only its type is read) */
             if (P->dist != D_OFF && dp == DP_PRE) {
-                float d = dist_proc(P, &v->os, x + B), g = 0.0f;
+                float d, g = 0.0f;
+                BM(core, BM_FIL); d = dist_proc(P, &v->os, x + B); BM(core, BM_DIS);
                 if (P->bal1 > 0.0f || P->bal2 > 0.0f || P->baln > 0.0f) {   /* the share for filter 2: the balances by the sources' levels */
                     float l1 = P->lvl1, l2 = P->lvl2, ln = P->noise, t = l1 + l2 + ln;
                     g = t > 1e-6f ? (l1 * P->bal1 + l2 * P->bal2 + ln * P->baln) / t : 0.0f;
@@ -2074,25 +2120,35 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
             else { fa = &f1; sa = &v->fl[0]; ba = &x; fb = &P->f2; sb = &v->fl[1]; bb = &B; }
             if (!par) {
                 float y = filt_run(sa, fa, v->acc, *ba) + *bb;
-                if (P->dist != D_OFF && dp == DP_MID) y = dist_proc(P, &v->os, y);
+                if (P->dist != D_OFF && dp == DP_MID) { BM(core, BM_FIL); y = dist_proc(P, &v->os, y); BM(core, BM_DIS); }
                 x = filt_run(sb, fb, v->acc, y);
             } else {
                 float y1 = fa->type == F_OFF && *ba == 0.0f ? 0.0f : filt_run(sa, fa, v->acc, *ba);
                 float y2 = fb->type == F_OFF && *bb == 0.0f ? 0.0f : filt_run(sb, fb, v->acc, *bb);
                 x = y1 + y2;
             }
-            if (P->dist != D_OFF && dp == DP_POST) x = dist_proc(P, &v->os, x);
+            if (P->dist != D_OFF && dp == DP_POST) { BM(core, BM_FIL); x = dist_proc(P, &v->os, x); BM(core, BM_DIS); }
+            BM(core, BM_FIL);
         }
     }
 
-    /* ENV1: the amplifier */
-    e1 = env_step(&v->e1, P->a * t1, P->d * t1, P->s + CE.sus * 0.70710678f * (X->cx + X->cz) + smod, P->r * t1, P->ca1, P->cd1, P->cr1, P->loop1, 1);
+    /* ENV1: the amplifier (ECO: a step every ECR samples, and a ramp to it, one step behind) */
+    if (!g_eco) { e1 = env_step(&v->e1, P->a * t1, P->d * t1, P->s + CE.sus * 0.70710678f * (X->cx + X->cz) + smod, P->r * t1, P->ca1, P->cd1, P->cr1, P->loop1, 1); v->e1h = e1; v->e1d = 0.0f; }
+    else {   /* (from where the envelope is: ECO switched on under a note does not dip) */
+        if (ctl) {
+            float es = t1 * (1.0f / ECR);
+            v->e1d = (env_step(&v->e1, P->a * es, P->d * es, P->s + CE.sus * 0.70710678f * (X->cx + X->cz) + smod, P->r * es, P->ca1, P->cd1, P->cr1, P->loop1, 1) - v->e1h) * (1.0f / ECR);
+        }
+        e1 = v->e1h += v->e1d;
+        if (e1 < 0.0f) e1 = v->e1h = 0.0f;
+    }
     v->env = e1;
     v->stage = v->e1.seg == ES_IDLE ? 0 : !v->e1.gate ? 3 : v->e1.seg == ES_A ? 1 : 2;
     v->accs += 0.0111f * (v->acc - v->accs);
     out = x * e1 * ampg * (1.0f + 0.6f * v->accs);
     v->last = out;
     if (v->xf != 0.0f) { out += v->xf; v->xf *= 0.9887f; if (fabsf(v->xf) < 1e-6f) v->xf = 0.0f; }   /* 2 ms */
+    BM(core, BM_MOD);
     return out;
 }
 
@@ -4437,18 +4493,19 @@ static void run_fxdelay(const char *dir)
  * every line (small = room, large = hall). The output is the wet signal only, for use as a send. */
 #define RVN 4096                                /* the reverb's lines: 93 ms, SIZE up to 1.2; 16-bit, like the delay's */
 typedef struct { float rt60, size, pre, damp, lowcut, diff, mod, width; } reverb_p;
-typedef struct { short line[8][RVN]; short pre[8192]; short ap[4][1024]; int w, pw, apw[4]; float lp[8], lo[8], ph[8]; reverb_p last; int init; float g[8], comp, ad, ah; float mv[8], mdv[8]; int mcr; } reverb_t;   /* g, comp, ad, ah: worked out when the settings change */
+typedef struct { short line[8][RVN]; short pre[8192]; short ap[4][1024]; int w, pw, apw[4]; float lp[8], lo[8], ph[8]; reverb_p last; int init; float g[8], comp, ad, ah; float mv[8], mdv[8]; int mcr;
+                 float fsl, dsz[8]; int eh, em; float ex, ol, orr, xg; } reverb_t;   /* fsl: the rate the settings were worked out for; dsz: the lines' lengths; eh..orr: ECO's half rate */   /* g, comp, ad, ah: worked out when the settings change */
 
-static FMX_HOT void reverb_proc(reverb_t *rv, const reverb_p *p, float inl, float inr, float *wl, float *wr)
+static FMX_HOT void reverb_run(reverb_t *rv, const reverb_p *p, float x, float *wl, float *wr, float fs)
 {
     static const float base[8] = {29.7f, 37.1f, 41.1f, 43.7f, 53.3f, 59.9f, 67.7f, 73.9f};
     static const int apl[4] = {225, 341, 441, 556};
     static const float sg[8] = {1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f};
-    float x = 0.5f * (inl + inr), tap[8], y[8], l = 0.0f, r = 0.0f, m, sd, size = fminf(p->size, 1.2f), ad, ah;
-    int i, k, pd = (int)(p->pre * FS * 0.001f);
-    if (!rv->init || wneq(&rv->last, p, sizeof *p)) {   /* the settings changed: the filters, the loop gains */
-        float comp, wc = TWO_PI * 1000.0f / FS, c = cosf(wc), sn = sinf(wc), dr, di, er, ei, lpm, hr, hi;
-        ad = 1.0f - expf(-TWO_PI * p->damp / FS); ah = 1.0f - expf(-TWO_PI * p->lowcut / FS);
+    float tap[8], y[8], l = 0.0f, r = 0.0f, m, sd, size = fminf(p->size, 1.2f), ad, ah;
+    int i, k, pd = (int)(p->pre * fs * 0.001f), ah2 = fs < FS;
+    if (!rv->init || rv->fsl != fs || wneq(&rv->last, p, sizeof *p)) {   /* the settings changed: the filters, the loop gains */
+        float comp, wc = TWO_PI * 1000.0f / fs, c = cosf(wc), sn = sinf(wc), dr, di, er, ei, lpm, hr, hi;
+        ad = 1.0f - expf(-TWO_PI * p->damp / fs); ah = 1.0f - expf(-TWO_PI * p->lowcut / fs);
         /* the damping and low-cut filters sit inside the loop, so they shorten the decay of the mids too:
          * the gain is raised by what they take away at 1 kHz, so that RT60 is the decay of the mids */
         dr = 1.0f - (1.0f - ad) * c; di = (1.0f - ad) * sn;      /* 1 - (1-a) e^-jw */
@@ -4458,14 +4515,15 @@ static FMX_HOT void reverb_proc(reverb_t *rv, const reverb_p *p, float inl, floa
         comp = 1.0f / (lpm * sqrtf(hr * hr + hi * hi));
         for (i = 0; i < 8; i++)
             rv->g[i] = powf(10.0f, -3.0f * (base[i] * size * 0.001f) / ((1.55f - 0.5f * fmaxf(0.0f, size - 1.4f)) * p->rt60)) * comp;
-        rv->comp = comp; rv->ad = ad; rv->ah = ah; wcpy(&rv->last, p, sizeof *p); rv->init = 1;
+        for (i = 0; i < 8; i++) rv->dsz[i] = base[i] * size * fs * 0.001f;
+        rv->comp = comp; rv->ad = ad; rv->ah = ah; wcpy(&rv->last, p, sizeof *p); rv->init = 1; rv->fsl = fs;
     }
     ad = rv->ad; ah = rv->ah;
     rv->pw = (rv->pw + 1) & 8191;
     rv->pre[rv->pw] = dl_q(x);
     x = (float)rv->pre[(rv->pw - (pd > 8000 ? 8000 : pd)) & 8191] * (1.0f / DLS);
     for (k = 0; k < 4; k++) {                    /* four allpass diffusers in series */
-        int idx = (rv->apw[k] + 1) & 1023, rd = (idx - apl[k]) & 1023;
+        int idx = (rv->apw[k] + 1) & 1023, rd = (idx - (apl[k] >> ah2)) & 1023;   /* (half the rate: half the samples, the same time) */
         float d = (float)rv->ap[k][rd] * (1.0f / DLS), v = x - p->diff * d;
         rv->ap[k][idx] = dl_q(v); rv->apw[k] = idx;
         x = d + p->diff * v;
@@ -4474,15 +4532,16 @@ static FMX_HOT void reverb_proc(reverb_t *rv, const reverb_p *p, float inl, floa
     if (--rv->mcr < 0) {                             /* the lines' slow sways (0.1 to 0.4 Hz): a target every CR samples, a ramp between */
         rv->mcr = CR - 1;
         for (i = 0; i < 8; i++) {
-            float t = p->mod * 0.0006f * FS * sinf(TWO_PI * (rv->ph[i] + (float)CR * (0.11f + 0.037f * (float)i) / FS));
+            float t;
+            rv->ph[i] += (float)CR * (0.11f + 0.037f * (float)i) / fs; rv->ph[i] -= floorf(rv->ph[i]);   /* (the sways' phases: here, once a step) */
+            t = p->mod * 0.0006f * fs * sinf(TWO_PI * rv->ph[i]);
             rv->mdv[i] = (t - rv->mv[i]) * (1.0f / CR);
         }
     }
     for (i = 0; i < 8; i++) {
-        float d = base[i] * size * FS * 0.001f, mod = (rv->mv[i] += rv->mdv[i]);
+        float d = rv->dsz[i], mod = (rv->mv[i] += rv->mdv[i]);
         tap[i] = dl_read16(rv->line[i], rv->w - 1, d + mod > 4.0f ? d + mod : 4.0f, RVN - 1);
         y[i] = tap[i];
-        rv->ph[i] += (0.11f + 0.037f * (float)i) / FS; rv->ph[i] -= floorf(rv->ph[i]);
     }
     /* the Hadamard mix (fast Walsh-Hadamard, 8 points), scaled to keep the energy */
     for (k = 1; k < 8; k <<= 1)
@@ -4501,6 +4560,26 @@ static FMX_HOT void reverb_proc(reverb_t *rv, const reverb_p *p, float inl, floa
     l *= 0.5f; r *= 0.5f;
     m = 0.5f * (l + r); sd = 0.5f * (l - r);
     *wl = m + p->width * sd; *wr = m - p->width * sd;
+}
+
+/* the reverb as the chain runs it: at the full rate, or (ECO) at half of it, on the mean of two samples, and the output
+ * halfway between two steps on the step's sample, the step itself on the next: the tail loses what is over 10 kHz, and costs half */
+static FMX_HOT void reverb_proc(reverb_t *rv, const reverb_p *p, float inl, float inr, float *wl, float *wr)
+{
+    float x = 0.5f * (inl + inr);
+    int want = g_eco != 0;
+    /* ECO switched under a tail: the lines hold the other rate's samples (read at once, a jump): the reverb fades out over
+     * 5 ms the old way, goes on the new one and fades in (a new reverb starts silent: its first 5 ms out are 0 anyway) */
+    if (want != rv->em) { if ((rv->xg -= 1.0f / 220.0f) <= 0.0f) { rv->xg = 0.0f; rv->em = want; } }
+    else if (rv->xg < 1.0f) { rv->xg += 1.0f / 220.0f; if (rv->xg > 1.0f) rv->xg = 1.0f; }
+    if (!rv->em) { reverb_run(rv, p, x, wl, wr, FS); rv->ol = *wl; rv->orr = *wr; rv->ex = x; }
+    else if ((rv->eh ^= 1)) {
+        float nl, nr;
+        reverb_run(rv, p, 0.5f * (x + rv->ex), &nl, &nr, 0.5f * FS);
+        *wl = 0.5f * (rv->ol + nl); *wr = 0.5f * (rv->orr + nr);
+        rv->ol = nl; rv->orr = nr;
+    } else { rv->ex = x; *wl = rv->ol; *wr = rv->orr; }
+    if (rv->xg < 1.0f) { *wl *= rv->xg; *wr *= rv->xg; }
 }
 
 /* The reverb's impulse response, analysed by the script that follows: written as a wav file, stereo, no scaling. */
@@ -4560,7 +4639,7 @@ static void run_fxreverb(const char *dir)
  * a gentle, wide delay, a high Q a narrow, longer one), LFO and RATE sweep FREQ by an amount in octaves, MIX blends with the dry. */
 #define DPN 32
 typedef struct { float freq, pinch, stages, width, lfo, rate, mix; } disperser_p;
-typedef struct { float z1[DPN], z2[DPN], ph; float c1[DPN], c2[DPN]; int cnt; float e3[DPN], lpinch; int ln; float lfc, lw; } disperser_t;   /* e3: each stage's place, 2^(3v), kept while STAGES and PINCH stay */   /* c1, c2: the allpasses' a1, a2, worked out every 16 samples */
+typedef struct { float z1[DPN], z2[DPN], ph; float c1[DPN], c2[DPN]; int cnt; float e3[DPN], lpinch; int ln; float lfc, lw; int mono; } disperser_t;   /* e3: each stage's place, 2^(3v), kept while STAGES and PINCH stay */   /* c1, c2: the allpasses' a1, a2, worked out every 16 samples */
 
 static FMX_HOT2 void disperser_coef(disperser_t *d, const disperser_p *p, int n)
 {   /* the coefficients: every 16 samples (the sweep's LFO is slow) */
@@ -5450,7 +5529,17 @@ static FMX_HOT void fxslot_run(fxslot_t *s, const fxslot_p *p, float inl, float 
     case FX_CHORUS: chorus_proc(s->ch, &p->ch, inl, inr, outl, outr); break;
     case FX_DELAY: delay_proc(s->dl, &p->dl, inl, inr, outl, outr); break;
     case FX_REVERB: { float wl, wr; reverb_proc(s->rv, &p->rv, inl, inr, &wl, &wr); *outl = inl + p->rvmix * wl; *outr = inr + p->rvmix * wr; } break;
-    case FX_DISPERSER: { int n = disp_n(&p->dp); *outl = disperser_proc(s->dp[0], &p->dp, inl); *outr = disperser_run(s->dp[1], s->dp[0], &p->dp, n, inr); } break;
+    case FX_DISPERSER: {
+        /* MONO (as the OTT): both sides alike for 2048 samples, the left's allpasses serve both, and the right's take the left's
+         * state when they part (test 9: half the disperser's time on the voices' sum alone). ECO: the middle through the
+         * allpasses, what differs between the sides dry, at any time (and the right side's state follows the left's) */
+        disperser_t *a = s->dp[0], *b = s->dp[1];
+        if (g_eco) { float m = 0.5f * (inl + inr), d = 0.5f * (inl - inr), y = disperser_proc(a, &p->dp, m); *outl = y + d; *outr = y - d; b->mono = 2048; break; }
+        if (inl == inr) { if (b->mono < 2048) b->mono++; }
+        else { if (b->mono >= 2048) { wcpy(b->z1, a->z1, sizeof a->z1); wcpy(b->z2, a->z2, sizeof a->z2); } b->mono = 0; }
+        *outl = disperser_proc(a, &p->dp, inl);
+        *outr = b->mono >= 2048 ? *outl : disperser_run(b, a, &p->dp, disp_n(&p->dp), inr);
+    } break;
     case FX_OTT: ott_proc(s->ot, &p->ot, inl, inr, outl, outr); break;
     default: *outl = inl; *outr = inr;
     }
@@ -5486,11 +5575,12 @@ static FMX_HOT void chain_proc(chain_t *c, const chain_p *p, float inl, float in
     int i, done_fx = 0;
     unsigned oc = CHAIN_ORD[(unsigned)p->order < 24u ? p->order : p->order < 0 ? 0 : 23];
     float l = inl, r = inr;
+    BM_START(2);
     for (i = 0; i < 4; i++, oc >>= 2) {
         int m = (int)(oc & 3u);
-        if (m == MOD_EQ) { if (p->eq_on) eq_proc(&c->eq, &p->eq, l, r, &l, &r); }
-        else if (m == MOD_CLIP) { if (p->clip_on) clip_proc(&c->clip, &p->clip, l, r, &l, &r); }
-        else if (p->route == FXR_SERIAL) { int k = m == MOD_FX1 ? 0 : 1; fxslot_run(&c->fx[k], &p->fx[k], l, r, &l, &r); }
+        if (m == MOD_EQ) { if (p->eq_on) { eq_proc(&c->eq, &p->eq, l, r, &l, &r); BM(2, BM_EQC); } }
+        else if (m == MOD_CLIP) { if (p->clip_on) { clip_proc(&c->clip, &p->clip, l, r, &l, &r); BM(2, BM_EQC); } }
+        else if (p->route == FXR_SERIAL) { int k = m == MOD_FX1 ? 0 : 1; fxslot_run(&c->fx[k], &p->fx[k], l, r, &l, &r); BM(2, BM_FX1 + k); }
         else if (!done_fx) {                          /* PARALLEL: the block, where the first FX stands */
             /* out = base + (y1 - what slot 1 was fed) + (y2 - what slot 2 was fed). With no OTT in the block, both slots and the
              * base are the plain dry. With an OTT, whose output is 1.5 ms late and whose crossovers leave two allpasses (at XLO and
@@ -5522,6 +5612,7 @@ static FMX_HOT void chain_proc(chain_t *c, const chain_p *p, float inl, float in
             l = base[0] + (y[0][0] - fed[0][0]) + (y[1][0] - fed[1][0]);
             r = base[1] + (y[0][1] - fed[0][1]) + (y[1][1] - fed[1][1]);
             done_fx = 1;
+            BM(2, BM_FX1);
         }
     }
     c->li = (c->li + 1) % OTT_LA;

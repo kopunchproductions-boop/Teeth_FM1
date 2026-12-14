@@ -1351,7 +1351,7 @@ static void sym_midi(int x, int y, int w, int h, int a)
 static void build_extra_pages(void)
 {
     int i;
-    par_t *t, *c, *q;
+    par_t *t, *c, *q, *e;
     for (i = 0; i < NCHARS; i++) { char_nm[i][0] = CHARSET[i]; char_nm[i][1] = 0; char_np[i] = char_nm[i]; }
     char_np[0] = "SPACE";
     memset(&save_page, 0, sizeof save_page);
@@ -1363,7 +1363,8 @@ static void build_extra_pages(void)
     t = pE("CHANNEL", &pr_ch, N_CH, 17, 0); t->uionly = 2;
     c = pB("PROG CHG", &pr_prg); c->uionly = 2;
     q = pI("PRESET CC", &pr_pcc, 0, 0, 127, U_PLAIN); q->text = pcc_text; q->uionly = 2;
-    addp("MIDI", G_GLO, SY_MIDI, EN_BOTH, t, c, q, 0);
+    e = pB("ECO", &pr_eco); e->uionly = 2;            /* the lighter DSP for every sound (proto.c: g_eco), kept with the settings */
+    addp("MIDI", G_GLO, SY_MIDI, EN_BOTH, t, c, q, e);
 }
 
 /* ================================================================== CC MAP
@@ -1722,7 +1723,7 @@ static void ui_encoders(void)
             const page_t *was_lo = lower();
             par_turn(p, d);
             if (!p->uionly && !ui_edited) { ui_edited = 1; gui_dirty(0, 0, GUI_W, HDR_DIRTY); }
-            if (p->uionly == 2) prefs_due = plat_ms() + 1500u;
+            if (p->uionly == 2) { prefs_due = plat_ms() + 1500u; g_eco_req = pr_eco; }
             if (p->getf == map_cc_getf) ui_dirty_page = 1;
             if (cw_hide[c]) {                         /* a drawn control: its value in the header for a moment */
                 char b[16];
@@ -1867,11 +1868,21 @@ void ui_frame(void)
             /* the main core's whole block (its voices, the wait, the tape) and the second core's (its voices, the effects) */
             snprintf(ui_hdr_page, sizeof ui_hdr_page, "K0 %u K1 %u", (unsigned)((uint64_t)bn_voice_s * 100u / ((uint64_t)bn_frames_s * per)),
                      (unsigned)((uint64_t)bn_chain_s * 100u / ((uint64_t)bn_frames_s * per)));
-            {   /* the cores running, the notes sounding / allowed, the guard's average load (%), and its state: X the effects
-                 * bypassed, R something made cheaper (unison, oversampling, clipper, disperser, grains), nothing: all as set */
+            {   /* the second line, in turn, two seconds each:
+                 * 1. the cores running, the notes sounding / allowed, the guard's average load (%), and its state: X the effects
+                 *    bypassed, R something made cheaper (unison, oversampling, clipper, disperser, grains), nothing: all as set; E: ECO
+                 * 2. OS oscillators, FI filters (and noise), DI distortion: % of a core, all the voices together
+                 * 3. MO the modulations (envelopes, LFOs, matrix, AGE), GR the grains
+                 * 4. F1 F2 the two effects, EC the EQ and the clipper */
+                unsigned sc = (unsigned)(plat_ms() / 2000u) % 4u, pc[BM_N], k;
+                uint64_t dn = (uint64_t)bn_frames_s * per;
                 int rl = g_dos_off || g_osc_cap < 8 || g_uni_cap < NU || g_clip_cap < 4 || g_disp_cap < DPN || g_grmax < GRN;
-                snprintf(ui_hdr_info, sizeof ui_hdr_info, "%dC N%d/%d L%u%s", g_cores2 ? 2 : 1, synth_voices_on(), g_vlim,
-                         (unsigned)(g_lavg * 100.0f + 0.5f), g_fx_off ? "X" : rl ? "R" : "");
+                for (k = 0; k < BM_N; k++) pc[k] = (unsigned)((uint64_t)bn_ms[k] * 1600u / dn);
+                if (sc == 0) snprintf(ui_hdr_info, sizeof ui_hdr_info, "%dC N%d/%d L%u%s%s", g_cores2 ? 2 : 1, synth_voices_on(), g_vlim,
+                                      (unsigned)(g_lavg * 100.0f + 0.5f), g_fx_off ? "X" : rl ? "R" : "", g_eco ? "E" : "");
+                else if (sc == 1) snprintf(ui_hdr_info, sizeof ui_hdr_info, "OS%u FI%u DI%u", pc[BM_OSC], pc[BM_FIL], pc[BM_DIS]);
+                else if (sc == 2) snprintf(ui_hdr_info, sizeof ui_hdr_info, "MO%u GR%u", pc[BM_MOD], pc[BM_GR]);
+                else snprintf(ui_hdr_info, sizeof ui_hdr_info, "F1 %u F2 %u EC%u", pc[BM_FX1], pc[BM_FX2], pc[BM_EQC]);
             }
             gui_dirty(0, 0, GUI_W, HDR_DIRTY);
         }
