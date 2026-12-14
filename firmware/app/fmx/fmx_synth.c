@@ -118,7 +118,7 @@ static int core_pick(int skip)
     int k;
     float n0 = 0.0f, n1 = 0.0f, u = 1.0f;
     for (k = 0; k < NV; k++) if (k != skip && VS[k].stage) { if (VS[k].core) n1 += 1.0f; else n0 += 1.0f; }
-    if (g_cvo > 0.0f) { u = g_cfx / g_cvo; if (u > (float)NV) u = (float)NV; }
+    if (FGT0(g_cvo)) { u = g_cfx / g_cvo; if (u > (float)NV) u = (float)NV; }
     return n1 + u < n0 ? 1 : 0;
 }
 static FMX_HOT2 void synth_note_on_r(int note, float vel, int accent, int slide)
@@ -139,7 +139,7 @@ static FMX_HOT2 void synth_note_on_r(int note, float vel, int accent, int slide)
             m->acc = na;
         } else {
             if (m->age == 0 || m->stage == 0) { voice_on(m, &P, f, na); m->age = ++v_age; }
-            else { voice_retrig(m, &P, f, na); if (P.glide > 0.0f) voice_glide(m, &P, from, f, P.glide); }
+            else { voice_retrig(m, &P, f, na); if (FGT0(P.glide)) voice_glide(m, &P, from, f, P.glide); }
             m->vel = vel;
         }
         m->evid = note;
@@ -158,7 +158,7 @@ static FMX_HOT2 void synth_note_on_r(int note, float vel, int accent, int slide)
         VS[pick].core = core_pick(pick);
         voice_on(&VS[pick], &P, f, na);
         VS[pick].vel = vel; VS[pick].evid = note; VS[pick].age = ++v_age;
-        if (P.glide > 0.0f && v_lastf > 0.0f) voice_glide(&VS[pick], &P, v_lastf, f, P.glide);
+        if (FGT0(P.glide) && FGT0(v_lastf)) voice_glide(&VS[pick], &P, v_lastf, f, P.glide);
     }
     v_lastf = f;
 }
@@ -286,24 +286,26 @@ static uint32_t bn_c1;                      /* the second core's work this block
 #ifdef FMX_BENCH
 /* THE PROCESSOR'S OWN COSTS, again (bench: once at the start, the least of 8 tries, cycles a step of a chain of 64, each step
  * waiting on the last; shown on the bench page's fifth screen): an addition, a multiplication, a float compare that picks
- * one of two values (what fminf, a clamp, an if on a float are), an int to float, a float to int */
-static uint32_t bn_cal[5];
+ * one of two values (what fminf, a clamp, an if on a float are), an int to float, a float to int, an addition and fmin, an integer compare that picks one of two */
+static uint32_t bn_cal[7];
 static volatile float bn_vf[2] = {1.0001f, 0.9999f};
 static void bn_calibrate(void)
 {
-    uint32_t t, b[5], k;
+    uint32_t t, b[7], k;
     int r, i, n = 0;
     float x, y = bn_vf[1], z = bn_vf[0];
-    for (k = 0; k < 5; k++) b[k] = 0xffffffffu;
+    for (k = 0; k < 7; k++) b[k] = 0xffffffffu;
     for (r = 0; r < 8; r++) {
         x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) x = x + y; t = plat_cycles() - t; if (t < b[0]) b[0] = t; bn_vf[0] = x > 2000.0f ? 1.0001f : bn_vf[0];
         x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) x = x * y; t = plat_cycles() - t; if (t < b[1]) b[1] = t; bn_vf[0] = x > 2.0f ? 1.0001f : bn_vf[0];
         x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) x = x > z ? y : z + x * 1e-9f; t = plat_cycles() - t; if (t < b[2]) b[2] = t; bn_vf[0] = x > 2.0f ? 1.0001f : bn_vf[0];
         x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) { n = (int)x + n; x = (float)n * 1e-6f + y; } t = plat_cycles() - t; if (t < b[3]) b[3] = t;
         x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) { n += (int)(x * 3.0f); x = y + (float)(n & 1); } t = plat_cycles() - t; if (t < b[4]) b[4] = t;
+        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) x = __builtin_fminf(x + y, z); t = plat_cycles() - t; if (t < b[5]) b[5] = t; bn_vf[0] = x > 2000.0f ? 1.0001f : bn_vf[0];
+        { int q = n; t = plat_cycles(); for (i = 0; i < 64; i++) q = q > 40 ? q - 37 : q + 5; t = plat_cycles() - t; if (t < b[6]) b[6] = t; n += q; }
         bn_vf[1] = (float)(n & 1) * 1e-9f + 0.9999f;
     }
-    for (k = 0; k < 5; k++) bn_cal[k] = (b[k] + 32u) / 64u;
+    for (k = 0; k < 7; k++) bn_cal[k] = (b[k] + 32u) / 64u;
 }
 /* (test9c measured the processor's own costs once at the start, in cycles: a float division 12, a multiplication 1, expf 84;
  * code in the fast RAM, the pool and the flash alike; a load each address from the last 9, plain or main RAM. Taken out
@@ -321,7 +323,7 @@ static FMX_HOT void voices_run(int core)
         for (k = 0; k < NV; k++)
             if (VS[k].core != core) continue;
             else if (VS[k].stage) acc += voice_sample(&VS[k], &P);
-            else if (VS[k].xf != 0.0f) { acc += VS[k].xf; VS[k].xf *= 0.9887f; if (fabsf(VS[k].xf) < 1e-6f) VS[k].xf = 0.0f; }
+            else if (FNZ(VS[k].xf)) { acc += VS[k].xf; VS[k].xf *= 0.9887f; if (fabsf(VS[k].xf) < 1e-6f) VS[k].xf = 0.0f; }
         vmix[core][i] = acc;
     }
 }
@@ -352,7 +354,7 @@ static FMX_HOT2 void fx_mod(void)
     for (k = 0; k < 2; k++) {
         fxslot_p *q = &Cm.fx[k];
         float a = f[3 * k], b = f[3 * k + 1], m = f[3 * k + 2];
-        if (a == 0.0f && b == 0.0f && m == 0.0f) continue;
+        if (FZ(a) && FZ(b) && FZ(m)) continue;
         switch (q->type) {
         case FX_CHORUS: q->ch.rate = clampf(q->ch.rate * exp2f(4.0f * a), 0.05f, 8.0f); q->ch.depth = clampf(q->ch.depth * exp2f(3.0f * b), 0.2f, 10.0f); q->ch.mix = clampf(q->ch.mix + m, 0.0f, 1.0f); break;
         case FX_DELAY: { float g = exp2f(2.0f * a); q->dl.tl = clampf(q->dl.tl * g, 10.0f, 740.0f); q->dl.tr = clampf(q->dl.tr * g, 10.0f, 740.0f);
@@ -565,7 +567,7 @@ static FMX_HOT void synth_render_(int32_t *out, int frames)
         q_stale = 3; g_lfoblk++; g_eco = g_eco_req;   /* (ECO: the UI's setting, the same for both cores all the block) */                    /* the routed patch copies and the LFOs' point order: anew once a block */
         mx_prepare(&P);                             /* the matrix list and AGE's depths, before either core needs them */
         lfo_shape_c(&P.lfo[0], 0.0f); lfo_shape_c(&P.lfo[1], 0.0f);   /* (the point order, filled here, only read by the voices) */
-        if (P.age > 0.0f) for (i = 0; i < n; i++) {
+        if (FGT0(P.age)) for (i = 0; i < n; i++) {
             g_time += FMX_DT;
             chaos_step(&g_ch, &P);
             ch_v[i][0] = g_cx; ch_v[i][1] = g_cy; ch_v[i][2] = g_cz; ch_v[i][3] = g_lfomul;
@@ -591,14 +593,14 @@ static FMX_HOT void synth_render_(int32_t *out, int frames)
             int nv = 0;
             for (i = 0; i < NV; i++) nv += VS[i].stage != 0;
             float cf = (float)c1_fx / (float)n, cv = nv ? (float)(c0_vo + c1_vo) / (float)(n * nv) : 0.0f;
-            g_cfx += g_cfx > 0.0f ? 0.05f * (cf - g_cfx) : cf;         /* (the first measure as it is: not grown from zero) */
-            if (nv) g_cvo += g_cvo > 0.0f ? 0.05f * (cv - g_cvo) : cv;
+            g_cfx += FGT0(g_cfx) ? 0.05f * (cf - g_cfx) : cf;         /* (the first measure as it is: not grown from zero) */
+            if (nv) g_cvo += FGT0(g_cvo) ? 0.05f * (cv - g_cvo) : cv;
             FMX_FAR(core_even)((float)c0_vo / (float)n, (float)(c1_vo + c1_fx) / (float)n);
         }
         for (i = 0; i < n; i++) {                   /* the voices of both cores, the tape: into the ring for the effects */
             float acc = vmix[0][i] + vmix[1][i];
             g_cz = ch_v[i][2];                      /* (the tape's dropouts follow the chaos's Z) */
-            if (P.age > 0.0f) acc = 4.0f * tape_proc(&TP, P.age, 0.25f * acc);
+            if (FGT0(P.age)) acc = 4.0f * tape_proc(&TP, P.age, 0.25f * acc);
             if (!(acc == acc) || acc > 1e6f || acc < -1e6f) {     /* never let a blown-up voice through: reset the sound */
                 acc = 0.0f; FMX_FAR(synth_hard_reset_do)();
             }

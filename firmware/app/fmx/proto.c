@@ -66,8 +66,18 @@
 #endif
 /* fminf and fmaxf inline: on the FM-1 they were calls into the RAM library, a tenth of a voice's time in the routes. A NaN
  * is passed over as the library does (the other value is returned), so a clamp still catches one. */
-static inline __attribute__((always_inline)) float fmn_i(float a, float b) { return a < b || b != b ? a : b; }
-static inline __attribute__((always_inline)) float fmx_i(float a, float b) { return a > b || b != b ? a : b; }
+/* (now the processor's own fmin and fmax: one instruction each, where a float compare costs some 15 cycles on the FM-1) */
+static inline __attribute__((always_inline)) float fmn_i(float a, float b) { return __builtin_fminf(a, b); }
+static inline __attribute__((always_inline)) float fmx_i(float a, float b) { return __builtin_fmaxf(a, b); }
+/* FLOAT TESTS AS INTEGER ONES: on the FM-1 a float lives in an ordinary register, and a float compare costs some 15 cycles
+ * where an integer one costs one. Against 0 and 1 the bits alone tell (the same answers as the float compares, NaN aside):
+ * x > 0, x != 0, x == 0, x >= 1 */
+static inline __attribute__((always_inline)) uint32_t fbits(float x) { union { float f; uint32_t u; } c; c.f = x; return c.u; }
+static inline __attribute__((always_inline)) float bitsf(uint32_t u) { union { float f; uint32_t u; } c; c.u = u; return c.f; }
+#define FGT0(x) ((int32_t)fbits(x) > 0)
+#define FNZ(x) ((fbits(x) << 1) != 0u)
+#define FZ(x) ((fbits(x) << 1) == 0u)
+#define FGE1(x) ((int32_t)fbits(x) >= 0x3F800000)
 #undef fminf
 #undef fmaxf
 #define fminf fmn_i
@@ -96,7 +106,7 @@ static FMX_HOT2 __attribute__((noinline)) void bm_mark(int c, int k)   /* (one c
 static FMX_HOT2 __attribute__((noinline)) float tanh_i(float x)   /* (one copy, in the pool: inlined at every use it did not fit) */
 {
     float z = x * x, y;
-    if (z > 24.72f) return x > 0.0f ? 1.0f : -1.0f;   /* (|x| > 4.97, where the approximant reaches 1) */
+    if (z > 24.72f) return FGT0(x) ? 1.0f : -1.0f;   /* (|x| > 4.97, where the approximant reaches 1) */
     y = x * (135135.0f + z * (17325.0f + z * (378.0f + z))) / (135135.0f + z * (62370.0f + z * (3150.0f + 28.0f * z)));
     return y > 1.0f ? 1.0f : y < -1.0f ? -1.0f : y;
 }
@@ -182,7 +192,7 @@ static float g_lfomv = 1.0f;                         /* the matrix's, for the LF
 typedef struct { float *d; int n; float root; const short *pcm; float sr; } gsample_t;
 /* root: MIDI note of the sample's pitch. The samples are floats (d) or, on the instrument, 16-bit in the flash (pcm);
  * sr: their rate (0: GSR) */
-static inline FMX_HOT2 float gsr(const gsample_t *s) { return s->sr > 0.0f ? s->sr : GSR; }
+static inline FMX_HOT2 float gsr(const gsample_t *s) { return FGT0(s->sr) ? s->sr : GSR; }
 typedef struct { float pos, size, overlap, spray, jitter, scan, pitchr, rev, shape, att, rel, gain;
                  filt_p gf1, gf2; int groute; float gbal;          /* the granular engine's own filters: see gran_filter */
                  int gdist; float gdrive, gmix, gdchar; int goversample, gdistpos;   /* and its distortion */
@@ -308,7 +318,12 @@ static inline __attribute__((always_inline)) float rnd01(void)
 }
 /* floorf for the oscillators' phases (|x| far below 2^31): the same value, inline. A libm call on the PC, and the
  * oscillator took seven or more a sample (with emit_crossings' two each call) */
-static inline __attribute__((always_inline)) float ffl(float x) { float t = (float)(int)x; return t > x ? t - 1.0f : t; }
+static inline __attribute__((always_inline)) float ffl(float x)
+{   /* the nearest whole number (adding 1.5 2^23 rounds the fraction away), less 1 when that is above x: the sign of x - r
+     * as 1.0f or 0.0f straight from the bits. No compare and no conversion (each some 15 cycles on the FM-1); exact below 2^22 */
+    float r = (x + 12582912.0f) - 12582912.0f;
+    return r - bitsf((fbits(x - r) >> 31) * 0x3F800000u);
+}
 static inline __attribute__((always_inline)) float mtof(float n) { return 440.0f * exp2f((n - 69.0f) / 12.0f); }
 
 static FMX_HOT2 float wv(int wf, float p, float pw)      /* the naive wave at phase p in [0,1) */
@@ -473,8 +488,8 @@ static FMX_HOT2 float dcblock(os_t *os, int k, float fsr, float x)
  * the grid sits): low = cold, the cutoff side clips and the 2nd harmonic is strong; high = hot, the grid side clips. */
 static __attribute__((unused)) float triode(float v, float s0)   /* (the reference: the shapers use triode_k) */
 {
-    float vg = v > 0.0f ? 0.6f * tanhf(v * (1.0f / 0.6f)) : v;
-    float a = vg + s0, ip = a > 0.0f ? a * sqrtf(a) : 0.0f;
+    float vg = FGT0(v) ? 0.6f * tanhf(v * (1.0f / 0.6f)) : v;
+    float a = vg + s0, ip = FGT0(a) ? a * sqrtf(a) : 0.0f;
     float ip0 = s0 * sqrtf(s0), gain = 1.5f * sqrtf(s0);
     return -(ip - ip0) / gain;
 }
@@ -552,7 +567,7 @@ static inline __attribute__((always_inline)) float sqrt_i(float a)   /* a > 0: b
 }
 static inline FMX_HOT2 float triode_k(float v, float s0, float ip0, float ig)
 {
-    float vg = v > 0.0f ? 0.6f * tanhf(v * (1.0f / 0.6f)) : v;
+    float vg = FGT0(v) ? 0.6f * tanhf(v * (1.0f / 0.6f)) : v;
     float a = vg + s0, ip = a > 1e-30f ? a * sqrt_i(a) : 0.0f;
     return -(ip - ip0) * ig;
 }
@@ -749,7 +764,7 @@ static FMX_HOT float dist_proc(const patch_t *P, os_t *os, float x)
 {
     float y, w = (P->drive - 1.0f) * DIST_IN;
     if (P->dist == D_OFF) return x;
-    w = w >= 1.0f ? P->mix : w > 0.0f ? w * P->mix : 0.0f;
+    w = FGE1(w) ? P->mix : FGT0(w) ? w * P->mix : 0.0f;
     if (w <= 0.0f) {                                    /* the dry sound, and nothing to work out */
         if (P->oversample && P->dist != D_CRUSH) { os->dw = (os->dw + 1) & 31; os->dry[os->dw] = x; os->wet[os->dw] = x; x = os->dry[(os->dw - (HBD[0].nh - 1)) & 31]; }
         return x;
@@ -805,7 +820,7 @@ static FMX_HOT2 float env_shape(float x, float c)       /* 0..1 to 0..1 */
 {
     float k;
     if (c > -0.01f && c < 0.01f) return x;
-    if (c > 0.0f) { k = 7.0f * c; return (expf(k * x) - 1.0f) / (expf(k) - 1.0f); }
+    if (FGT0(c)) { k = 7.0f * c; return (expf(k * x) - 1.0f) / (expf(k) - 1.0f); }
     k = -7.0f * c;
     return 1.0f - (expf(k * (1.0f - x)) - 1.0f) / (expf(k) - 1.0f);
 }
@@ -817,18 +832,18 @@ static inline FMX_HOT2 float env_shape_e(env_t *e, float x, float c, float inc)
 {
     float ks;
     if (c > -0.01f && c < 0.01f) return x;
-    if (c != e->cc) { float k = 7.0f * (c > 0.0f ? c : -c); e->cc = c; e->ck = k; e->cden = 1.0f / (expf(k) - 1.0f); e->ei = 0.0f; }
-    ks = c > 0.0f ? e->ck : -e->ck;                   /* (the negative curve's e^(k (1 - x)) shrinks by e^(-k inc) a sample) */
+    if (c != e->cc) { float k = 7.0f * (FGT0(c) ? c : -c); e->cc = c; e->ck = k; e->cden = 1.0f / (expf(k) - 1.0f); e->ei = 0.0f; }
+    ks = FGT0(c) ? e->ck : -e->ck;                   /* (the negative curve's e^(k (1 - x)) shrinks by e^(-k inc) a sample) */
     if (inc != e->ei) { e->ei = inc; e->em = expf(ks * inc); e->en = 0; }
-    if (--e->en < 0 || x != e->xl + inc) { e->en = 15; e->ex = expf(c > 0.0f ? e->ck * x : e->ck * (1.0f - x)); }
+    if (--e->en < 0 || x != e->xl + inc) { e->en = 15; e->ex = expf(FGT0(c) ? e->ck * x : e->ck * (1.0f - x)); }
     else e->ex *= e->em;
     e->xl = x;
-    if (c > 0.0f) return (e->ex - 1.0f) * e->cden;
+    if (FGT0(c)) return (e->ex - 1.0f) * e->cden;
     return 1.0f - (e->ex - 1.0f) * e->cden;
 }
 static inline __attribute__((always_inline)) float env_inc(env_t *e, float t)   /* 1 / (t FS + 1), divided anew only when t changes */
 {
-    if (t != e->la || !(e->li > 0.0f)) { e->la = t; e->li = 1.0f / (t * FS + 1.0f); }
+    if (t != e->la || !(FGT0(e->li))) { e->la = t; e->li = 1.0f / (t * FS + 1.0f); }
     return e->li;
 }
 
@@ -846,12 +861,12 @@ static FMX_HOT float env_step(env_t *e, float a, float d, float s, float r, floa
     switch (e->seg) {
     case ES_A:
         inc = env_inc(e, a); e->x += inc;
-        if (e->x >= 1.0f) { e->v = 1.0f; e->seg = ES_D; e->x = 0.0f; break; }
+        if (FGE1(e->x)) { e->v = 1.0f; e->seg = ES_D; e->x = 0.0f; break; }
         e->v = e->from + (1.0f - e->from) * env_shape_e(e, e->x, ca, inc);
         break;
     case ES_D:
         inc = env_inc(e, d); e->x += inc;
-        if (e->x >= 1.0f) {
+        if (FGE1(e->x)) {
             e->v = s; e->x = 0.0f; e->from = s;
             if (loop == ELOOP_AD && e->gate) e->seg = ES_A;
             else if (loop == ELOOP_ADR && keep) e->seg = ES_R;
@@ -865,7 +880,7 @@ static FMX_HOT float env_step(env_t *e, float a, float d, float s, float r, floa
         break;
     case ES_R:
         inc = env_inc(e, r); e->x += inc;
-        if (e->x >= 1.0f) {
+        if (FGE1(e->x)) {
             e->v = 0.0f; e->x = 0.0f; e->from = 0.0f;
             e->seg = loop == ELOOP_ADR && keep ? ES_A : ES_IDLE;
             break;
@@ -906,7 +921,7 @@ static chx_t g_chx[2] = {{0, 0, 0, 1}, {0, 0, 0, 1}};
 typedef struct { float rate, chaos, pitch, wave, lfo, sus; } chaos_eff_t;
 static inline __attribute__((always_inline)) void chaos_eff(const patch_t *P, chaos_eff_t *e)
 {
-    if (P->age > 0.0f) {
+    if (FGT0(P->age)) {
         float a = P->age > 1.0f ? 1.0f : P->age, d = a * sqrtf(a);
         e->chaos = 0.3f + 0.7f * a;
         e->rate = P->ch_mode == CH_STEPS ? 2.0f + 8.0f * a : 0.15f + 1.1f * a;
@@ -950,7 +965,7 @@ static FMX_HOT2 void chaos_step(chaos_t *c, const patch_t *P)
     } else {
         float r = 3.2f + 0.8f * (E.chaos < 0.0f ? 0.0f : E.chaos > 1.0f ? 1.0f : E.chaos), lo = r * r * (4.0f - r) / 16.0f, hi = r / 4.0f, sl = P->ch_slope < 0.0f ? 0.0f : P->ch_slope > 1.0f ? 1.0f : P->ch_slope, u;
         c->ph += E.rate / FS;
-        if (c->ph >= 1.0f) {
+        if (FGE1(c->ph)) {
             c->ph -= floorf(c->ph);
             for (i = 0; i < 3; i++) c->from[i] = c->out[i];
             c->lg[2] = c->lg[1]; c->lg[1] = c->lg[0];                 /* Y and Z: the two values before, so the three are the same map seen with a lag */
@@ -962,7 +977,7 @@ static FMX_HOT2 void chaos_step(chaos_t *c, const patch_t *P)
         for (i = 0; i < 3; i++) v[i] = c->from[i] + (c->to[i] - c->from[i]) * u;
     }
     {   static float kk;                              /* (the slew's coefficient: worked out once) */
-        if (!(kk > 0.0f)) kk = 1.0f - expf(-1.0f / (tau * FS));
+        if (!(FGT0(kk))) kk = 1.0f - expf(-1.0f / (tau * FS));
         k = kk;
     }
     for (i = 0; i < 3; i++) {
@@ -970,7 +985,7 @@ static FMX_HOT2 void chaos_step(chaos_t *c, const patch_t *P)
         c->sm[i] += k * (c->out[i] - c->sm[i]);
     }
     g_cx = c->sm[0]; g_cy = c->sm[1]; g_cz = c->sm[2];
-    g_lfomul = E.lfo != 0.0f ? exp2f(E.lfo * g_cz) : 1.0f;
+    g_lfomul = FNZ(E.lfo) ? exp2f(E.lfo * g_cz) : 1.0f;
     g_chx0.cx = g_cx; g_chx0.cy = g_cy; g_chx0.cz = g_cz; g_chx0.lm = g_lfomul;   /* (what a single core's voices read) */
 }
 
@@ -1063,14 +1078,14 @@ static FMX_HOT_B float lfo_step_m(lfo_t *s, const lfo_p *l, float m, float st)  
     else if (l->wave == LW_RANDOM) v = s->prev + (s->next - s->prev) * (0.5f - 0.5f * cosf(PI_F * s->ph));
     else v = lfo_shape_c(l, s->ph);
     if (!l->bipolar) v = 0.5f * (v + 1.0f);
-    if (l->fade > 0.0f) {
+    if (FGT0(l->fade)) {
         float ft = lfo_len(l->fadesync, l->fadediv, l->fademod, l->fade), g = 1.0f - s->age / ft;
-        v *= g > 0.0f ? g : 0.0f;
+        v *= FGT0(g) ? g : 0.0f;
     }
     s->age += st * (1.0f / FS);
     if (!s->done) {
         s->ph += st * (f / FS);
-        if (s->ph >= 1.0f) {
+        if (FGE1(s->ph)) {
             if (l->envmode) { s->ph = 1.0f - 1e-7f; s->done = 1; }    /* one cycle, then hold at its end */
             else {
                 fl = floorf(s->ph); s->ph -= fl;
@@ -1081,7 +1096,7 @@ static FMX_HOT_B float lfo_step_m(lfo_t *s, const lfo_p *l, float m, float st)  
     {   /* DECLICK: a jump in the shape (square, S&H, a drawn step) slewed over 0.7 ms, or a twentieth of the period at high rates */
         static float k07;                             /* the 0.7 ms slew's coefficient, worked out once */
         float tau = 0.05f / f < 0.0007f ? 0.05f / f : 0.0007f, kk;
-        if (!(k07 > 0.0f)) k07 = 1.0f - expf(-1.0f / (0.0007f * FS));
+        if (!(FGT0(k07))) k07 = 1.0f - expf(-1.0f / (0.0007f * FS));
         kk = tau == 0.0007f ? k07 : 1.0f - expf(-1.0f / (tau * FS));
         if (st != 1.0f) kk = st * kk / (1.0f - kk + st * kk);   /* a step for st samples: the same lag as st steps of one ((1 - k) / k samples) */
         if (s->first) { s->sm = v; s->first = 0; }
@@ -1100,7 +1115,7 @@ static inline FMX_HOT2 void lfo_tick(lfo_t *s, const lfo_p *l, float m, float st
     s->first = 1;
     if (!s->done) {
         s->ph += st * (lfo_hz_m(l, m) / FS);
-        if (s->ph >= 1.0f) {
+        if (FGE1(s->ph)) {
             if (l->envmode) { s->ph = 1.0f - 1e-7f; s->done = 1; }
             else { s->ph -= floorf(s->ph); s->from = s->cur = s->held; s->held = lfo_rnd(s); s->prev = s->next; s->next = lfo_rnd(s); }
         }
@@ -1200,14 +1215,14 @@ static FMX_HOT2 void voice_on(voice_t *v, const patch_t *P, float f, float acc) 
     env_gate(&v->e1, 1); env_gate(&v->e2, 1);
     lfo_start(&v->l[0], &P->lfo[0], 0x9e3779b9u ^ (unsigned)(f * 1000.0f)); lfo_start(&v->l[1], &P->lfo[1], 0x85ebca6bu ^ (unsigned)(f * 777.0f));
     for (k = 0; k < NU; k++) {
-        v->p1[k] = P->phr1 > 0.0f ? frac1(P->ph1 + P->phr1 * rnd01()) : P->ph1;   /* each unison voice draws its own */
+        v->p1[k] = FGT0(P->phr1) ? frac1(P->ph1 + P->phr1 * rnd01()) : P->ph1;   /* each unison voice draws its own */
         v->q1p[k] = v->p1[k];
     }
-    v->p2 = P->phr2 > 0.0f ? frac1(P->ph2 + P->phr2 * rnd01()) : P->ph2;
+    v->p2 = FGT0(P->phr2) ? frac1(P->ph2 + P->phr2 * rnd01()) : P->ph2;
     v->q2p = v->p2;
     v->pms = v->p1[0];                                /* the sync master starts with osc 1 (exactly so without unison) */
     v->vel = 1.0f; v->note = 69.0f + 12.0f * log2f(f / 440.0f); v->rnd = mx_rnd();
-    if (P->fmkeep > 0.0f) {                           /* FM KEEP's measure starts from the clean fundamental, so a note does not start with a doubled one */
+    if (FGT0(P->fmkeep)) {                           /* FM KEEP's measure starts from the clean fundamental, so a note does not start with a doubled one */
         float ka, kb; keep_clean(P, &ka, &kb);
         for (k = 0; k < NU; k++) { v->keep[k][0] = v->keep[k][1] = ka; v->keep[k][2] = v->keep[k][3] = kb; }
     }
@@ -1223,7 +1238,7 @@ static FMX_HOT2 void voice_retrig(voice_t *v, const patch_t *P, float f, float a
     v->stage = 1; v->f = v->ft = f; v->pre = 1.0f; v->acc = acc;   /* the filter keeps its state: zeroing it clicked */
     if (!v->eng) v->fl[0].fenv = v->fl[1].fenv = 1.0f;
     env_gate(&v->e1, 1); env_gate(&v->e2, 1);                                      /* both envelopes restart from where they are */
-    for (k = 0; k < 2; k++) if (P->lfo[k].retrig || P->lfo[k].envmode || P->lfo[k].fade > 0.0f) lfo_start(&v->l[k], &P->lfo[k], v->l[k].rs);
+    for (k = 0; k < 2; k++) if (P->lfo[k].retrig || P->lfo[k].envmode || FGT0(P->lfo[k].fade)) lfo_start(&v->l[k], &P->lfo[k], v->l[k].rs);
     v->note = 69.0f + 12.0f * log2f(f / 440.0f); v->rnd = mx_rnd();
     if (P->engine == ENG_GRAN && P->gsmp) v->gv.ratio = v->gv.ratio0 = exp2f((v->note - P->gsmp->root) / 12.0f);
 }
@@ -1232,7 +1247,7 @@ static FMX_HOT2 void voice_retrig(voice_t *v, const patch_t *P, float f, float a
  * move at once, the pitch itself follows in time gt (0: it jumps) */
 static FMX_HOT2 void voice_glide(voice_t *v, const patch_t *P, float from, float f, float gt)
 {
-    v->ft = f; v->gt = gt; v->f = gt > 0.0f ? from : f;
+    v->ft = f; v->gt = gt; v->f = FGT0(gt) ? from : f;
     v->note = 69.0f + 12.0f * log2f(f / 440.0f);
     if (P->engine == ENG_GRAN && P->gsmp) v->gv.ratio0 = exp2f((v->note - P->gsmp->root) / 12.0f);
 }
@@ -1315,18 +1330,18 @@ static FMX_HOT float osc_step(voice_t *v, const patch_t *P, float fs)
     float dm = ifs * P->fmratio, beta = P->fm;
     float o1, o2, sum = 0.0f, p2n, q2, tm = 0.0f, xs = 0.0f, pmn, mod, fmv, s2;
     int wrapped = 0;
-    int xon = P->xm12 > 0.0f || P->xm21 > 0.0f;
+    int xon = FGT0(P->xm12) || FGT0(P->xm21);
     int sync_on = P->sync && !xon;                    /* a cross modulation turns the sync off */
     float c2 = P->xm12 * v->x1, c1 = P->xm21 * v->x2; /* the other oscillator's value from the step before */
 
     /* osc 2's waveform only when something hears it: its level, or a modulation or cross modulation that takes the waveform
      * (its phase always runs, for the sync, the sine and a later turn up). Its steps and band-limiting were a fifth of a plain voice. */
-    int use2 = P->lvl2 != 0.0f || (P->modwave && (P->am > 0.0f || P->rm > 0.0f || (beta != 0.0f && P->fmsrc))) || (P->xm21 > 0.0f && P->xsrc);
-    if (beta != 0.0f && !P->fmsrc) { v->pm += dm; v->pm -= ffl(v->pm); }   /* the separate FM sine (only when it is the modulator) */
+    int use2 = FNZ(P->lvl2) || (P->modwave && (FGT0(P->am) || FGT0(P->rm) || (FNZ(beta) && P->fmsrc))) || (FGT0(P->xm21) && P->xsrc);
+    if (FNZ(beta) && !P->fmsrc) { v->pm += dm; v->pm -= ffl(v->pm); }   /* the separate FM sine (only when it is the modulator) */
 
     /* osc 1's master phase: where it wraps in this sample */
     pmn = v->pms + d1c;
-    if (pmn >= 1.0f) { pmn -= 1.0f; wrapped = 1; tm = pmn / d1c; }   /* tm: how much of the sample lies after the wrap */
+    if (FGE1(pmn)) { pmn -= 1.0f; wrapped = 1; tm = pmn / d1c; }   /* tm: how much of the sample lies after the wrap */
     v->pms = pmn;
 
     /* osc 2: reset by osc 1 when SYNC is on */
@@ -1351,19 +1366,19 @@ static FMX_HOT float osc_step(voice_t *v, const patch_t *P, float fs)
     if (use2) o2 = bl_out(&v->b2, wv(P->wf2, q2 - ffl(q2), P->pw2));   /* one sample late, like osc 1's output */
     else { o2 = 0.0f; v->b2.prev = v->b2.cur = 0.0f; }
     {   /* osc 2's sine and the separate FM sine only when something reads them (two sines a sample for nothing, before) */
-        int use_mod = P->am > 0.0f || P->rm > 0.0f || (beta != 0.0f && P->fmsrc);
-        s2 = (use_mod && !P->modwave) || (P->xm21 > 0.0f && !P->xsrc) ? sinf(TWO_PI * q2) : 0.0f;
+        int use_mod = FGT0(P->am) || FGT0(P->rm) || (FNZ(beta) && P->fmsrc);
+        s2 = (use_mod && !P->modwave) || (FGT0(P->xm21) && !P->xsrc) ? sinf(TWO_PI * q2) : 0.0f;
     }
     mod = P->modwave ? o2 : v->m2d;                   /* the sine, one sample late too, so it lines up with osc 1's output */
     v->m2d = s2;
-    fmv = beta == 0.0f ? 0.0f : P->fmsrc ? mod : sinf(TWO_PI * v->pm);
+    fmv = FZ(beta) ? 0.0f : P->fmsrc ? mod : sinf(TWO_PI * v->pm);
 
     /* FM KEEP: phase modulation takes energy out of osc 1's fundamental, and at some depths all of it (with a sine modulator the
      * carrier crosses zero at FM 0.38): a deep FM on a bass note then goes hollow at once. KEEP swaps the fundamental of each
      * unison voice for the unmodulated one: it measures the fundamental actually there (the voice's output demodulated in phase
      * with its own cycle, through a two-pole low-pass at 8 Hz) and adds KEEP x (clean - measured). It works for any modulator,
      * ratio or mix of FM, AM and RM, and at FM 0 it adds nothing. */
-    float ka = v->ka, kb = v->kb, kc = P->fmkeep > 0.0f ? v->kc : 0.0f;
+    float ka = v->ka, kb = v->kb, kc = FGT0(P->fmkeep) ? v->kc : 0.0f;
 
     /* osc 1: unison voices */
     for (k = 0; k < n; k++) {
@@ -1376,29 +1391,29 @@ static FMX_HOT float osc_step(voice_t *v, const patch_t *P, float fs)
         fl = ffl(pnew);
         v->p1[k] = pnew - fl; v->q1p[k] = q1 - fl;
         ok = bl_out(b, wv(P->wf1, q1 - ffl(q1), P->pw1));
-        if (kc > 0.0f) {                              /* the output is one sample late: its phase is the one before this step */
+        if (FGT0(kc)) {                              /* the output is one sample late: its phase is the one before this step */
             float sn = sinf(TWO_PI * pold), cs = cosf(TWO_PI * pold), *kq = v->keep[k];
             kq[0] += kc * (2.0f * ok * sn - kq[0]); kq[1] += kc * (kq[0] - kq[1]);
             kq[2] += kc * (2.0f * ok * cs - kq[2]); kq[3] += kc * (kq[2] - kq[3]);
             ok += P->fmkeep * ((ka - kq[1]) * sn + (kb - kq[3]) * cs);
         }
         sum += ok;
-        if (P->xm12 > 0.0f) xs += P->xsrc ? ok : sinf(TWO_PI * q1);
+        if (FGT0(P->xm12)) xs += P->xsrc ? ok : sinf(TWO_PI * q1);
     }
     v->x1 = xs / (float)n;
-    v->x2 = P->xm21 > 0.0f ? (P->xsrc ? o2 : s2) : 0.0f;
+    v->x2 = FGT0(P->xm21) ? (P->xsrc ? o2 : s2) : 0.0f;
 
     o1 = sum / sqrtf((float)n);
-    if (P->am > 0.0f) o1 *= 1.0f - 0.5f * P->am * (1.0f - mod);
-    if (P->rm > 0.0f) o1 *= 1.0f - P->rm + P->rm * mod;
+    if (FGT0(P->am)) o1 *= 1.0f - 0.5f * P->am * (1.0f - mod);
+    if (FGT0(P->rm)) o1 *= 1.0f - P->rm + P->rm * mod;
     {   /* two buses: what goes to filter 1 and what goes to filter 2, by each oscillator's balance */
         float y1 = P->lvl1 * o1, y2 = P->lvl2 * o2, A, B;
         A = (1.0f - P->bal1) * y1 + (1.0f - P->bal2) * y2;
         B = P->bal1 * y1 + P->bal2 * y2;
-        if (P->wfold > 0.0f) {                        /* the chaos oscillator's waveform route: a fold, at the oversampled rate, on each bus */
+        if (FGT0(P->wfold)) {                        /* the chaos oscillator's waveform route: a fold, at the oversampled rate, on each bus */
             float gn = (1.0f + 3.0f * P->wfold) * (1.0f / 1.5f);
             A = 1.5f * fold(A * gn);
-            if (B != 0.0f) B = 1.5f * fold(B * gn);
+            if (FNZ(B)) B = 1.5f * fold(B * gn);
         }
         v->ob = B;
         return A;
@@ -1409,7 +1424,7 @@ static FMX_HOT float osc_step(voice_t *v, const patch_t *P, float fs)
 static FMX_HOT float osc_dec(voice_t *v, const patch_t *P, int n, int lvl, float fs)
 {
     float a, b, aB, bB;
-    int two = P->bal1 > 0.0f || P->bal2 > 0.0f;         /* the second bus is decimated only when something goes to filter 2 */
+    int two = FGT0(P->bal1) || FGT0(P->bal2);         /* the second bus is decimated only when something goes to filter 2 */
     if (n <= 1) return osc_step(v, P, fs);
     a = osc_dec(v, P, n / 2, lvl + 1, fs); aB = v->ob;
     b = osc_dec(v, P, n / 2, lvl + 1, fs); bB = v->ob;
@@ -1612,7 +1627,7 @@ static FMX_HOT float flt_svf(filt_t *f, const filt_p *p, float x)
         y = x;
         for (i = 0; i < n; i++) y = svf_stage(f->sv[i], FM_HP, f->c[0], 1.414f, y);
         for (i = 0; i < n; i++) y = svf_stage(f->sv[2 + i], FM_LP, f->c[1], 1.414f, y);
-        if (f->c[2] > 0.0f) y += f->c[2] * svf_stage(f->sv[4], FM_BP, g, k, y);
+        if (FGT0(f->c[2])) y += f->c[2] * svf_stage(f->sv[4], FM_BP, g, k, y);
         f->fenv *= f->cdm;
         return y;
     }
@@ -1777,7 +1792,7 @@ static FMX_HOT float gvoice_grains(gvoice_t *v, const gsample_t *s, const gran_p
             g->wc = 1.0f; g->ws = 0.0f; g->rc = cosf(TWO_PI * g->il); g->rs = sinf(TWO_PI * g->il);
             if (rv) { g->inc = -inc; g->pos = start + inc * len; } else { g->inc = inc; g->pos = start; }
             { float e = g->pos + g->inc * (float)g->len, lo = fmn_i(g->pos, e), hi = fmx_i(g->pos, e);
-              g->in = lo >= 1.0f && hi < (float)(s->n - 3); }
+              g->in = FGE1(lo) && hi < (float)(s->n - 3); }
         }
         v->timer += period * (1.0f + p->jitter * 0.9f * grnd(v));
         if (v->timer < 1.0f) v->timer = 1.0f;
@@ -1790,7 +1805,7 @@ static FMX_HOT float gvoice_grains(gvoice_t *v, const gsample_t *s, const gran_p
             float ph, w;
             w = 0.5f - 0.5f * g->wc;                                /* Hann */
             { float c = g->wc * g->rc - g->ws * g->rs; g->ws = g->wc * g->rs + g->ws * g->rc; g->wc = c; }
-            if (shp > 0.0f) {                                       /* toward a trapezoid with short fades */
+            if (FGT0(shp)) {                                       /* toward a trapezoid with short fades */
                 float tz, sx, z;
                 ph = (float)g->age * g->il;
                 tz = ph < fade ? ph * ifade : (ph > 1.0f - fade ? (1.0f - ph) * ifade : 1.0f);
@@ -1921,7 +1936,7 @@ static int mx_grp;                                    /* the groups of destinati
 static unsigned g_mxgen;
 static float g_mdc[2][NMD];
 static chaos_eff_t g_ce;                              /* AGE's depths for the patch: once a block too */
-static inline FMX_HOT2 float e2z(float x) { return x != 0.0f ? exp2f(x) : 1.0f; }   /* 2^x, without the call for no modulation */
+static inline FMX_HOT2 float e2z(float x) { return FNZ(x) ? exp2f(x) : 1.0f; }   /* 2^x, without the call for no modulation */
 static FMX_HOT2 void mx_prepare(const patch_t *P0)
 {
     int k, j;
@@ -1932,7 +1947,7 @@ static FMX_HOT2 void mx_prepare(const patch_t *P0)
         for (j = 0; j < 4; j++) {
             const mslot_t *m = &P0->mx[k][j];
             mxe_t *e = &mxl[mxn];
-            if (m->dest == MD_NONE || m->amt == 0.0f) continue;
+            if (m->dest == MD_NONE || FZ(m->amt)) continue;
             mx_on = 1;
             if (m->dest != MD_AMP && !(m->dest > MD_NONE && m->dest < NMD)) continue;
             e->k = (unsigned char)k; e->d = (unsigned char)m->dest; e->amp = m->dest == MD_AMP;
@@ -2063,13 +2078,13 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
         }
     }
     BM(core, BM_MX);
-    routed = cut != 0.0f || pit2 != 0.0f || fmx != 0.0f || CE.wave > 0.0f || mxon;
+    routed = FNZ(cut) || FNZ(pit2) || FNZ(fmx) || FGT0(CE.wave) || mxon;
     if (routed) {                                     /* every route lands in a per-voice copy of the patch */
         {   int qm = 0;
             float ec = e2z(cut);
-            if (gran) { if (CE.wave > 0.0f || mxon) qm = QG_G; }
+            if (gran) { if (FGT0(CE.wave) || mxon) qm = QG_G; }
             else {
-                if (CE.wave > 0.0f) qm |= QG_W;
+                if (FGT0(CE.wave)) qm |= QG_W;
                 if (mxon) qm |= (mx_grp & 1 ? QG_W | QG_1 : 0) | (mx_grp & 2 ? QG_2 : 0) | (mx_grp & 4 ? QG_4 : 0);
             }
             q_fresh(Qp, P0, core, qm);
@@ -2077,12 +2092,12 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
         }
         if (Q.o2ratio) Q.fine2 += 100.0f * pit2; else Q.semi2 += pit2;
         Q.fm += fmx;
-        if (CE.wave > 0.0f && gran) Q.gr.jitter = fminf(1.0f, Q.gr.jitter + CE.wave * fabsf(X->cy));   /* AGE, granular: the grains stumble */
-        if (CE.wave > 0.0f && !gran) {                /* AGE, waveform: the pulse widths swing, and a fold comes in on the positive side */
+        if (FGT0(CE.wave) && gran) Q.gr.jitter = fminf(1.0f, Q.gr.jitter + CE.wave * fabsf(X->cy));   /* AGE, granular: the grains stumble */
+        if (FGT0(CE.wave) && !gran) {                /* AGE, waveform: the pulse widths swing, and a fold comes in on the positive side */
             float w = CE.wave;
             Q.pw1 = fminf(0.95f, fmaxf(0.05f, Q.pw1 + 0.45f * w * X->cy));
             Q.pw2 = fminf(0.95f, fmaxf(0.05f, Q.pw2 + 0.45f * w * X->cy));
-            Q.wfold = w * (X->cy > 0.0f ? X->cy : 0.0f);
+            Q.wfold = w * (FGT0(X->cy) ? X->cy : 0.0f);
         }
         if (mxon && !gran) {                          /* (the oscillators', filters' and drive's: the granular engine has its own, below;
                                                        * only the groups some slot goes to: the others' sums are all 0) */
@@ -2090,7 +2105,7 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
                 float w = md[MD_WAVE];
                 Q.pw1 = fminf(0.95f, fmaxf(0.05f, Q.pw1 + md[MD_PW1] + 0.45f * w));
                 Q.pw2 = fminf(0.95f, fmaxf(0.05f, Q.pw2 + md[MD_PW2] + 0.45f * w));
-                if (w > 0.0f) Q.wfold = fminf(1.0f, Q.wfold + w);
+                if (FGT0(w)) Q.wfold = fminf(1.0f, Q.wfold + w);
                 Q.lvl1 = fmaxf(0.0f, Q.lvl1 + md[MD_LVL1]); Q.lvl2 = fmaxf(0.0f, Q.lvl2 + md[MD_LVL2]); Q.noise = fmaxf(0.0f, Q.noise + md[MD_NOISE]);
                 Q.am = fminf(fmaxf(Q.am + md[MD_AM], 0.0f), 1.0f); Q.rm = fminf(fmaxf(Q.rm + md[MD_RM], 0.0f), 1.0f);
                 Q.xm12 = fmaxf(0.0f, Q.xm12 + md[MD_XM12]); Q.xm21 = fmaxf(0.0f, Q.xm21 + md[MD_XM21]);
@@ -2132,7 +2147,7 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
                    * born from now on (each grain keeps the pitch it was born with) */
         gvoice_t *g = &v->gv;
         g->core = core;
-        g->ratio = g->ratio0 * (v->f / v->ft) * (pit != 0.0f ? exp2f(pit / 12.0f) : 1.0f);
+        g->ratio = g->ratio0 * (v->f / v->ft) * (FNZ(pit) ? exp2f(pit / 12.0f) : 1.0f);
         x = gvoice_grains(g, P->gsmp, &P->gr, v->e1.seg != ES_IDLE);
         x = gran_filter(g, &P->gr, x);
         BM(core, BM_GR);
@@ -2143,10 +2158,10 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
             v->ocr = CR - 1;
             if (v->o2m <= 0.0f) { v->o2m = t; v->o2d = 0.0f; } else v->o2d = (t - v->o2m) * (1.0f / CR);
             for (k = 0; k < NU; k++) v->dtm[k] = n == 1 || k >= n ? 1.0f : exp2f(P->detune * (-1.0f + 2.0f * (float)k / (float)(n - 1)) / 1200.0f);
-            if (P->fmkeep > 0.0f) { v->kc = 1.0f - expf(-TWO_PI * 8.0f / (FS * (float)os)); keep_clean(P, &v->ka, &v->kb); }
+            if (FGT0(P->fmkeep)) { v->kc = 1.0f - expf(-TWO_PI * 8.0f / (FS * (float)os)); keep_clean(P, &v->ka, &v->kb); }
         }
         fsave = v->f;
-        if (pit != 0.0f) v->f *= exp2f(pit / 12.0f);  /* the pitch of both oscillators, for this sample only */
+        if (FNZ(pit)) v->f *= exp2f(pit / 12.0f);  /* the pitch of both oscillators, for this sample only */
         x = osc_dec(v, P, os, 0, FS * (float)os);
         v->f = fsave;
         BM(core, BM_OSC);
@@ -2164,13 +2179,13 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
             filt_t *sa, *sb;
             filt_p f1;
             int par = P->route == RT_PARALLEL, dp = P->distpos == DP_MID && par ? DP_PRE : P->distpos;
-            if (P->noise > 0.0f) { nz = P->noise * noise_gen(v, P->noisetype); x += (1.0f - P->baln) * nz; B += P->baln * nz; }
-            if (P->pre_d > 0.0f) { x *= v->pre; B *= v->pre; v->pre *= expf(-4.6f / (P->pre_d * FS)); }   /* -40 dB after PRE_D seconds */
+            if (FGT0(P->noise)) { nz = P->noise * noise_gen(v, P->noisetype); x += (1.0f - P->baln) * nz; B += P->baln * nz; }
+            if (FGT0(P->pre_d)) { x *= v->pre; B *= v->pre; v->pre *= expf(-4.6f / (P->pre_d * FS)); }   /* -40 dB after PRE_D seconds */
             if (P->ftype != F_OFF) filt_from_patch(&f1, P); else f1.type = F_OFF;   /* (filter 1 off: only its type is read) */
             if (P->dist != D_OFF && dp == DP_PRE) {
                 float d, g = 0.0f;
                 BM(core, BM_FIL); d = dist_proc(P, &v->os, x + B); BM(core, BM_DIS);
-                if (P->bal1 > 0.0f || P->bal2 > 0.0f || P->baln > 0.0f) {   /* the share for filter 2: the balances by the sources' levels */
+                if (FGT0(P->bal1) || FGT0(P->bal2) || FGT0(P->baln)) {   /* the share for filter 2: the balances by the sources' levels */
                     float l1 = P->lvl1, l2 = P->lvl2, ln = P->noise, t = l1 + l2 + ln;
                     g = t > 1e-6f ? (l1 * P->bal1 + l2 * P->bal2 + ln * P->baln) / t : 0.0f;
                 }
@@ -2207,7 +2222,7 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
     v->accs += 0.0111f * (v->acc - v->accs);
     out = x * e1 * ampg * (1.0f + 0.6f * v->accs);
     v->last = out;
-    if (v->xf != 0.0f) { out += v->xf; v->xf *= 0.9887f; if (fabsf(v->xf) < 1e-6f) v->xf = 0.0f; }   /* 2 ms */
+    if (FNZ(v->xf)) { out += v->xf; v->xf *= 0.9887f; if (fabsf(v->xf) < 1e-6f) v->xf = 0.0f; }   /* 2 ms */
     BM(core, BM_AMP);
     return out;
 }
@@ -2227,7 +2242,7 @@ static FMX_HOT2 float tape_proc(tape_t *t, float age, float x)
         float fc = 20000.0f * exp2f(-2.2f * a);
         t->age = age; t->tb = tanhf(g * b); t->k = 1.0f - expf(-TWO_PI * fc / FS);   /* the highs going */
     }
-    if (!(cu > 0.0f)) { cu = 1.0f - expf(-1.0f / (0.008f * FS)); cd = 1.0f - expf(-1.0f / (0.040f * FS)); }
+    if (!(FGT0(cu))) { cu = 1.0f - expf(-1.0f / (0.008f * FS)); cd = 1.0f - expf(-1.0f / (0.040f * FS)); }
     tb = t->tb; k = t->k;
     y = (tanhf(g * (x + b)) - tb) / (g * (1.0f - tb * tb));                 /* saturation, leaning (even harmonics), unity small-signal gain */
     t->l1 += k * (y - t->l1); t->l2 += k * (t->l1 - t->l2); y = t->l2;
@@ -2275,17 +2290,17 @@ static float *render(patch_t *P, const ev_t *ev, int nev, float total, autom_fn 
                         m->acc = na; m->evid = j;
                     } else {
                         if (m->age == 0) { voice_on(m, P, ev[j].freq, na); m->age = ++age; }
-                        else { voice_retrig(m, P, ev[j].freq, na); if (P->glide > 0.0f) voice_glide(m, P, from, ev[j].freq, P->glide); }
-                        m->vel = ev[j].vel > 0.0f ? ev[j].vel : 1.0f;
+                        else { voice_retrig(m, P, ev[j].freq, na); if (FGT0(P->glide)) voice_glide(m, P, from, ev[j].freq, P->glide); }
+                        m->vel = FGT0(ev[j].vel) ? ev[j].vel : 1.0f;
                         m->evid = j;
                     }
                 } else {
                     for (k = 0; k < NV; k++) if (vs[k].stage == 0) { pick = k; break; }
                     if (pick < 0) for (k = 0; k < NV; k++) if (vs[k].age < oldest) { oldest = vs[k].age; pick = k; }
                     voice_on(&vs[pick], P, ev[j].freq, na);
-                    vs[pick].vel = ev[j].vel > 0.0f ? ev[j].vel : 1.0f;
+                    vs[pick].vel = FGT0(ev[j].vel) ? ev[j].vel : 1.0f;
                     vs[pick].evid = j; vs[pick].age = ++age; vid[j] = pick;
-                    if (P->glide > 0.0f && lastf > 0.0f) voice_glide(&vs[pick], P, lastf, ev[j].freq, P->glide);   /* POLY GLIDE: each new note comes from the last one played */
+                    if (FGT0(P->glide) && FGT0(lastf)) voice_glide(&vs[pick], P, lastf, ev[j].freq, P->glide);   /* POLY GLIDE: each new note comes from the last one played */
                 }
                 lastf = ev[j].freq;
             }
@@ -2307,8 +2322,8 @@ static float *render(patch_t *P, const ev_t *ev, int nev, float total, autom_fn 
         }
         for (k = 0; k < NV; k++)
             if (vs[k].stage) acc += voice_sample(&vs[k], P);
-            else if (vs[k].xf != 0.0f) { acc += vs[k].xf; vs[k].xf *= 0.9887f; if (fabsf(vs[k].xf) < 1e-6f) vs[k].xf = 0.0f; }
-        if (P->age > 0.0f) acc = 4.0f * tape_proc(&tp, P->age, 0.25f * acc);   /* AGE's tape, at the master's -12 dB */
+            else if (FNZ(vs[k].xf)) { acc += vs[k].xf; vs[k].xf *= 0.9887f; if (fabsf(vs[k].xf) < 1e-6f) vs[k].xf = 0.0f; }
+        if (FGT0(P->age)) acc = 4.0f * tape_proc(&tp, P->age, 0.25f * acc);   /* AGE's tape, at the master's -12 dB */
         out[i] = acc;
     }
     free(vs); free(state); free(vid);
@@ -2326,7 +2341,7 @@ static void write_wav(const char *path, const float *x, int n, float peak_to)
     unsigned char hdr[44];
     if (!f) { perror(path); return; }
     for (i = 0; i < n; i++) if (fabsf(x[i]) > pk) pk = fabsf(x[i]);
-    g = peak_to > 0.0f && pk > 0.0f ? peak_to / pk : 1.0f;
+    g = FGT0(peak_to) && FGT0(pk) ? peak_to / pk : 1.0f;
     memcpy(hdr, "RIFF", 4); { int v = 36 + bytes; memcpy(hdr + 4, &v, 4); }
     memcpy(hdr + 8, "WAVEfmt ", 8); memcpy(hdr + 16, &fmtlen, 4); memcpy(hdr + 20, &fmt, 2); memcpy(hdr + 22, &ch, 2);
     memcpy(hdr + 24, &rate, 4); memcpy(hdr + 28, &byterate, 4); memcpy(hdr + 32, &ba, 2); memcpy(hdr + 34, &bits, 2);
@@ -3086,7 +3101,7 @@ static void run_stests(const char *dir)
                     printf("  width %.1f oct %2d dB/oct res %.1f:", wd[w], sl, rs[r]);
                     for (i = 0; i < 7; i++) printf(" %6.1f", svf_gain_db(&P, fr[i]));
                     for (f = 40.0f; f < 16000.0f; f *= 1.04f) { float g = svf_gain_db(&P, f); if (g > pk) pk = g; }
-                    for (f = 40.0f; f < 16000.0f; f *= 1.04f) if (svf_gain_db(&P, f) > pk - 3.0f) { if (lo == 0.0f) lo = f; hi = f; }
+                    for (f = 40.0f; f < 16000.0f; f *= 1.04f) if (svf_gain_db(&P, f) > pk - 3.0f) { if (FZ(lo)) lo = f; hi = f; }
                     printf(" | peak %+5.1f, -3 dB %.0f-%.0f Hz\n", pk, lo, hi);
                 }
     }
@@ -4243,7 +4258,7 @@ static void write_wav_st(const char *path, const float *l, const float *r, int n
     (void)ch;
     if (!f) { perror(path); return; }
     for (i = 0; i < n; i++) { if (fabsf(l[i]) > pk) pk = fabsf(l[i]); if (fabsf(r[i]) > pk) pk = fabsf(r[i]); }
-    g = peak_to > 0.0f && pk > 0.0f ? peak_to / pk : 1.0f;
+    g = FGT0(peak_to) && FGT0(pk) ? peak_to / pk : 1.0f;
     memcpy(hdr, "RIFF", 4); memcpy(hdr + 4, &riff, 4);
     memcpy(hdr + 8, "WAVEfmt ", 8); memcpy(hdr + 16, &fmtlen, 4); memcpy(hdr + 20, &fmt, 2); memcpy(hdr + 22, &chs, 2);
     memcpy(hdr + 24, &rate, 4); memcpy(hdr + 28, &byterate, 4); memcpy(hdr + 32, &ba, 2); memcpy(hdr + 34, &bits, 2);
@@ -4286,7 +4301,7 @@ static FMX_HOT2 void chorus_proc(chorus_t *c, const chorus_p *p, float inl, floa
     int ch, v, n = p->voices < 1 ? 1 : p->voices > 4 ? 4 : p->voices;
     static const float nrm[5] = {1.0f, 1.0f, 0.70710678f, 0.57735027f, 0.5f};   /* 1 / sqrt(voices) */
     float a, norm = nrm[n], dsm = FS * 0.001f;
-    if (p->tone != c->ltone || c->ka == 0.0f) { c->ltone = p->tone; c->ka = 1.0f - expf(-TWO_PI * p->tone / FS); }   /* (not an expf a sample) */
+    if (p->tone != c->ltone || FZ(c->ka)) { c->ltone = p->tone; c->ka = 1.0f - expf(-TWO_PI * p->tone / FS); }   /* (not an expf a sample) */
     a = c->ka;
     c->w = (c->w + 1) & (DLN - 1);
     c->buf[0][c->w] = inl; c->buf[1][c->w] = inr;
@@ -4452,16 +4467,16 @@ static FMX_HOT void delay_proc(delay_t *dl, const delay_p *p, float inl, float i
         dl->lp[c] += al * (src - dl->lp[c]);
         dl->hpl[c] += ah * (dl->lp[c] - dl->hpl[c]);
         y = dl->lp[c] - dl->hpl[c];                                     /* high-passed and low-passed */
-        if (p->sat > 0.0f) y = tanhf(p->sat * y) / p->sat;
+        if (FGT0(p->sat)) y = tanhf(p->sat * y) / p->sat;
         fbs[c] = p->fb * y;
     }
     dl->buf[dl->w] = dl_q(((1.0f - p->cross) * in[0] + p->cross * mono) + fbs[0]);
     dl->buf[dl->n + dl->w] = dl_q(((1.0f - p->cross) * in[1]) + fbs[1]);
-    if (p->ppbal && p->cross > 0.0f && p->fb > 0.01f) {   /* PING-PONG BALANCE: the first echo is on the left and each crossing loses FB, so
+    if (p->ppbal && FGT0(p->cross) && p->fb > 0.01f) {   /* PING-PONG BALANCE: the first echo is on the left and each crossing loses FB, so
                                                           * the left echoes ran 1/FB louder than the right ones; sqrt(FB) off the left and onto
                                                           * the right makes each left-right pair of echoes equal */
         float k;
-        if (p->fb != dl->lfb || p->cross != dl->lcr || dl->ppk == 0.0f) { dl->lfb = p->fb; dl->lcr = p->cross; dl->ppk = powf(p->fb, 0.5f * p->cross); }   /* (not a powf a sample) */
+        if (p->fb != dl->lfb || p->cross != dl->lcr || FZ(dl->ppk)) { dl->lfb = p->fb; dl->lcr = p->cross; dl->ppk = powf(p->fb, 0.5f * p->cross); }   /* (not a powf a sample) */
         k = dl->ppk;
         tap[0] *= k; tap[1] *= fminf(1.0f / k, 4.0f);
     }
@@ -4715,8 +4730,8 @@ static FMX_HOT2 void disperser_coef(disperser_t *d, const disperser_p *p, int n)
         d->ln = n; d->lpinch = p->pinch; d->lfc = 0.0f;   /* (the stages moved: the coefficients anew) */
     }
     {
-        float fc = p->lfo != 0.0f ? p->freq * exp2f(p->lfo * sinf(TWO_PI * d->ph)) : p->freq;
-        if (fc == d->lfc && p->width == d->lw && d->lfc > 0.0f) return;   /* (no sweep, nothing moved: the same coefficients) */
+        float fc = FNZ(p->lfo) ? p->freq * exp2f(p->lfo * sinf(TWO_PI * d->ph)) : p->freq;
+        if (fc == d->lfc && p->width == d->lw && FGT0(d->lfc)) return;   /* (no sweep, nothing moved: the same coefficients) */
         d->lfc = fc; d->lw = p->width;
         for (k = 0; k < n; k++) {
             float f = fc * d->e3[k], w0, al, a0i;
@@ -4982,7 +4997,7 @@ static FMX_HOT void ott_proc(ott_t *o, const ott_p *p, float inl, float inr, flo
     float in[2] = {inl, inr}, b[2][3], og, gl[3], fr, ts = p->time < 0.1f ? 0.1f : p->time;
     int c, k, jump = 0, nc;
     if (o->xlo != p->xlo || o->xhi != p->xhi) ott_set(o, p->xlo, p->xhi);
-    if (p->out != o->lout || o->og == 0.0f) { o->lout = p->out; o->og = exp2f(p->out * 0.16609640f); }
+    if (p->out != o->lout || FZ(o->og)) { o->lout = p->out; o->og = exp2f(p->out * 0.16609640f); }
     og = o->og;
     /* MONO: the voices' sum is mono, and so is what an EQ, a clipper or a disperser make of it: with both sides alike for 2048
      * samples (46 ms, the crossovers' memory long gone), the left's bands serve both, and the right's state takes the left's
@@ -5378,7 +5393,7 @@ static FMX_HOT2 void clip_proc(clip_t *cl, const clip_p *p, float inl, float inr
     }
     if (p->truepeak) {                                /* and a plain clip at the ceiling as a safety net, which should hardly ever act */
         float c = cl->c;
-        for (k = 0; k < 2; k++) if (fabsf(y[k]) > c) { y[k] = y[k] > 0.0f ? c : -c; cl->nsafe++; }
+        for (k = 0; k < 2; k++) if (fabsf(y[k]) > c) { y[k] = FGT0(y[k]) ? c : -c; cl->nsafe++; }
     }
     *outl = y[0]; *outr = y[1];
 }
