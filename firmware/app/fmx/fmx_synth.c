@@ -284,43 +284,9 @@ static volatile int fx_bad;                 /* the chain made a NaN: the sound i
 static uint32_t bn_c1;                      /* the second core's work this block */
 #endif
 #ifdef FMX_BENCH
-/* THE PROCESSOR'S OWN COSTS (bench, measured once at the start, the least of 8 tries, in cycles): a float division and a
- * multiplication (each waiting on the last), expf (the RAM copy the DSP calls); 64 multiplications as a function in the
- * fast RAM, in the pool's RAM and in the flash; a load (each address from the last) from plain RAM and from the main RAM
- * (FMX_RAMBSS). Shown in the header (fmx_ui.c), after the modules: what makes the voices cost more here than on a PC. */
-static uint32_t bn_cal[8];
-static volatile float bn_vf[2] = {1.0001f, 0.9999f};
-#ifdef FMX_RAMBSS
-static uint32_t bn_ram[64] FMX_RAMBSS;
-#else
-static uint32_t bn_ram[64];
-#endif
-static uint32_t bn_bss[64];
-static FMX_HOT __attribute__((noinline)) float bn_code_fast(float x, float y) { int i; for (i = 0; i < 64; i++) x = x * y; return x; }
-static FMX_HOT2 __attribute__((noinline)) float bn_code_pool(float x, float y) { int i; for (i = 0; i < 64; i++) x = x * y; return x; }
-static __attribute__((noinline)) float bn_code_flash(float x, float y) { int i; for (i = 0; i < 64; i++) x = x * y; return x; }
-static __attribute__((noinline)) uint32_t bn_chase(const volatile uint32_t *a) { uint32_t i, k = 0; for (i = 0; i < 256; i++) k = a[k]; return k; }
-static void bn_calibrate(void)                       /* (from the UI, at the start) */
-{
-    uint32_t t, b[8], sink = 0;
-    int r, i, k;
-    float x, y = bn_vf[1];
-    for (k = 0; k < 8; k++) b[k] = 0xffffffffu;
-    for (i = 0; i < 64; i++) { bn_ram[i] = ((uint32_t)i * 17u + 1u) & 63u; bn_bss[i] = bn_ram[i]; }   /* (a cycle through all 64) */
-    for (r = 0; r < 8; r++) {
-        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) x = x / y; t = plat_cycles() - t; if (t < b[0]) b[0] = t; bn_vf[0] = x > 2.0f ? 1.0001f : x;
-        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) x = x * y; t = plat_cycles() - t; if (t < b[1]) b[1] = t; bn_vf[0] = x > 2.0f ? 1.0001f : x;
-        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) x = FMX_FAR(expf)(x * 0.001f); t = plat_cycles() - t; if (t < b[2]) b[2] = t; bn_vf[0] = x > 2.0f ? 1.0001f : x;
-        x = bn_vf[0]; t = plat_cycles(); x = FMX_FAR(bn_code_fast)(x, y); t = plat_cycles() - t; if (t < b[3]) b[3] = t;
-        t = plat_cycles(); x = FMX_FAR(bn_code_pool)(x, y); t = plat_cycles() - t; if (t < b[4]) b[4] = t;
-        t = plat_cycles(); x = FMX_FAR(bn_code_flash)(x, y); t = plat_cycles() - t; if (t < b[5]) b[5] = t; bn_vf[0] = x > 2.0f ? 1.0001f : x;
-        t = plat_cycles(); sink += bn_chase(bn_bss); t = plat_cycles() - t; if (t < b[6]) b[6] = t;
-        t = plat_cycles(); sink += bn_chase(bn_ram); t = plat_cycles() - t; if (t < b[7]) b[7] = t;
-    }
-    for (k = 0; k < 6; k++) bn_cal[k] = (b[k] + 32u) / 64u;
-    bn_cal[6] = (b[6] + 128u) / 256u; bn_cal[7] = (b[7] + 128u) / 256u;
-    bn_vf[1] = (float)(sink & 1u) + 0.9999f;
-}
+/* (test9c measured the processor's own costs once at the start, in cycles: a float division 12, a multiplication 1, expf 84;
+ * code in the fast RAM, the pool and the flash alike; a load each address from the last 9, plain or main RAM. Taken out
+ * since: what the voices cost more here than on a PC is the loads and expf.) */
 #endif
 static FMX_HOT void voices_run(int core)
 {

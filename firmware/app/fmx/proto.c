@@ -794,7 +794,8 @@ static FMX_HOT float dist_proc(const patch_t *P, os_t *os, float x)
  * note would never stop. */
 enum { ELOOP_OFF, ELOOP_AD, ELOOP_ADR };
 enum { ES_IDLE, ES_A, ES_D, ES_S, ES_R };
-typedef struct { int seg, gate; float x, v, from; float cc, ck, cden; } env_t;   /* cc, ck, cden: the curve the segment's shape was worked out for */
+typedef struct { int seg, gate; float x, v, from; float cc, ck, cden; float la, li, ex, em, ei, xl; int en; } env_t;   /* cc, ck, cden: the curve the segment's shape was worked out for;
+                                                                    * la, li: a segment's time and its step 1 / (la FS + 1); ex, em, ei, xl, en: see env_shape_e */
 
 static FMX_HOT2 float env_shape(float x, float c)       /* 0..1 to 0..1 */
 {
@@ -804,14 +805,27 @@ static FMX_HOT2 float env_shape(float x, float c)       /* 0..1 to 0..1 */
     k = -7.0f * c;
     return 1.0f - (expf(k * (1.0f - x)) - 1.0f) / (expf(k) - 1.0f);
 }
-/* the same for an envelope: 1 / (e^k - 1) kept while the curve stays, so a curved segment costs one expf a sample, not two
- * and a division */
-static inline FMX_HOT2 float env_shape_e(env_t *e, float x, float c)
+/* the same for an envelope: 1 / (e^k - 1) kept while the curve stays, and the exponential itself carried from sample to
+ * sample (x grows by inc a sample, so e^(k x) is multiplied by e^(k inc)): an expf every 16 samples, which also sets it
+ * exactly again, and whenever the step, the curve or the segment changes (x not the last one plus inc). An expf costs
+ * as much as eighty multiplications on the FM-1. */
+static inline FMX_HOT2 float env_shape_e(env_t *e, float x, float c, float inc)
 {
+    float ks;
     if (c > -0.01f && c < 0.01f) return x;
-    if (c != e->cc) { float k = 7.0f * (c > 0.0f ? c : -c); e->cc = c; e->ck = k; e->cden = 1.0f / (expf(k) - 1.0f); }
-    if (c > 0.0f) return (expf(e->ck * x) - 1.0f) * e->cden;
-    return 1.0f - (expf(e->ck * (1.0f - x)) - 1.0f) * e->cden;
+    if (c != e->cc) { float k = 7.0f * (c > 0.0f ? c : -c); e->cc = c; e->ck = k; e->cden = 1.0f / (expf(k) - 1.0f); e->ei = 0.0f; }
+    ks = c > 0.0f ? e->ck : -e->ck;                   /* (the negative curve's e^(k (1 - x)) shrinks by e^(-k inc) a sample) */
+    if (inc != e->ei) { e->ei = inc; e->em = expf(ks * inc); e->en = 0; }
+    if (--e->en < 0 || x != e->xl + inc) { e->en = 15; e->ex = expf(c > 0.0f ? e->ck * x : e->ck * (1.0f - x)); }
+    else e->ex *= e->em;
+    e->xl = x;
+    if (c > 0.0f) return (e->ex - 1.0f) * e->cden;
+    return 1.0f - (e->ex - 1.0f) * e->cden;
+}
+static inline __attribute__((always_inline)) float env_inc(env_t *e, float t)   /* 1 / (t FS + 1), divided anew only when t changes */
+{
+    if (t != e->la || !(e->li > 0.0f)) { e->la = t; e->li = 1.0f / (t * FS + 1.0f); }
+    return e->li;
 }
 
 static inline __attribute__((always_inline)) void env_gate(env_t *e, int on)
@@ -823,15 +837,16 @@ static inline __attribute__((always_inline)) void env_gate(env_t *e, int on)
 static FMX_HOT float env_step(env_t *e, float a, float d, float s, float r, float ca, float cd, float cr, int loop, int is_amp)
 {
     int keep = e->gate || !is_amp;                 /* may an ADR loop go on? */
+    float inc;
     if (s < 0.0f) s = 0.0f; else if (s > 1.0f) s = 1.0f;
     switch (e->seg) {
     case ES_A:
-        e->x += 1.0f / (a * FS + 1.0f);
+        inc = env_inc(e, a); e->x += inc;
         if (e->x >= 1.0f) { e->v = 1.0f; e->seg = ES_D; e->x = 0.0f; break; }
-        e->v = e->from + (1.0f - e->from) * env_shape_e(e, e->x, ca);
+        e->v = e->from + (1.0f - e->from) * env_shape_e(e, e->x, ca, inc);
         break;
     case ES_D:
-        e->x += 1.0f / (d * FS + 1.0f);
+        inc = env_inc(e, d); e->x += inc;
         if (e->x >= 1.0f) {
             e->v = s; e->x = 0.0f; e->from = s;
             if (loop == ELOOP_AD && e->gate) e->seg = ES_A;
@@ -839,19 +854,19 @@ static FMX_HOT float env_step(env_t *e, float a, float d, float s, float r, floa
             else e->seg = ES_S;
             break;
         }
-        e->v = 1.0f - (1.0f - s) * env_shape_e(e, e->x, cd);
+        e->v = 1.0f - (1.0f - s) * env_shape_e(e, e->x, cd, inc);
         break;
     case ES_S:
         e->v = s;
         break;
     case ES_R:
-        e->x += 1.0f / (r * FS + 1.0f);
+        inc = env_inc(e, r); e->x += inc;
         if (e->x >= 1.0f) {
             e->v = 0.0f; e->x = 0.0f; e->from = 0.0f;
             e->seg = loop == ELOOP_ADR && keep ? ES_A : ES_IDLE;
             break;
         }
-        e->v = e->from * (1.0f - env_shape_e(e, e->x, cr));
+        e->v = e->from * (1.0f - env_shape_e(e, e->x, cr, inc));
         break;
     default:
         e->v = 0.0f;
@@ -1926,21 +1941,29 @@ static FMX_HOT2 void mx_prepare(const patch_t *P0)
         }
 }
 static const patch_t *q_src[2];
-static FMX_HOT2 void q_fresh(patch_t *Q, const patch_t *P0, int core)
+/* the groups of fields a sample's routes change (m); those changed since the whole copy (q_dm) are put back each sample, the
+ * rest are left alone (a field read costs several cycles on the FM-1) */
+enum { QG_W = 1, QG_1 = 2, QG_2 = 4, QG_4 = 8, QG_G = 16 };
+static int q_dm[2];
+static FMX_HOT2 void q_fresh(patch_t *Q, const patch_t *P0, int core, int m)
 {
-    if ((q_stale >> core & 1) || P0 != q_src[core]) { wcpy(Q, P0, sizeof *Q); q_stale &= ~(1 << core); q_src[core] = P0; return; }
-    Q->fcut = P0->fcut; Q->f2.cut = P0->f2.cut; Q->f2.res = P0->f2.res; Q->fres = P0->fres;
+    if ((q_stale >> core & 1) || P0 != q_src[core]) { wcpy(Q, P0, sizeof *Q); q_stale &= ~(1 << core); q_src[core] = P0; q_dm[core] = m; return; }
+    m = q_dm[core] |= m;
+    Q->fcut = P0->fcut; Q->f2.cut = P0->f2.cut;
     Q->fine2 = P0->fine2; Q->semi2 = P0->semi2; Q->fm = P0->fm;
-    if (P0->engine == ENG_GRAN) {                     /* (only what the routes change: a whole copy a sample was a tenth of a granular voice) */
+    if (m & QG_G) {                     /* (only what the routes change: a whole copy a sample was a tenth of a granular voice) */
         gran_p *g = &Q->gr; const gran_p *h = &P0->gr;
         g->posmod = h->posmod; g->scan = h->scan; g->size = h->size; g->overlap = h->overlap; g->spray = h->spray; g->jitter = h->jitter;
         g->pitchr = h->pitchr; g->rev = h->rev; g->gf1.cut = h->gf1.cut; g->gf2.cut = h->gf2.cut; g->gf1.res = h->gf1.res; g->gf2.res = h->gf2.res;
         g->gbal = h->gbal; g->gdrive = h->gdrive; g->gmix = h->gmix;
     }
-    Q->pw1 = P0->pw1; Q->pw2 = P0->pw2; Q->wfold = P0->wfold;
-    Q->lvl1 = P0->lvl1; Q->lvl2 = P0->lvl2; Q->noise = P0->noise; Q->am = P0->am; Q->rm = P0->rm;
-    Q->xm12 = P0->xm12; Q->xm21 = P0->xm21; Q->detune = P0->detune;
-    Q->bal1 = P0->bal1; Q->bal2 = P0->bal2; Q->baln = P0->baln; Q->drive = P0->drive; Q->mix = P0->mix;
+    if (m & QG_W) { Q->pw1 = P0->pw1; Q->pw2 = P0->pw2; Q->wfold = P0->wfold; }
+    if (m & QG_1) {
+        Q->lvl1 = P0->lvl1; Q->lvl2 = P0->lvl2; Q->noise = P0->noise; Q->am = P0->am; Q->rm = P0->rm;
+        Q->xm12 = P0->xm12; Q->xm21 = P0->xm21; Q->detune = P0->detune;
+    }
+    if (m & QG_2) { Q->f2.res = P0->f2.res; Q->fres = P0->fres; Q->bal1 = P0->bal1; Q->bal2 = P0->bal2; Q->baln = P0->baln; }
+    if (m & QG_4) { Q->drive = P0->drive; Q->mix = P0->mix; }
 }
 static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
 {
@@ -2015,8 +2038,16 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
     BM(core, BM_MOD);
     routed = cut != 0.0f || pit2 != 0.0f || fmx != 0.0f || CE.wave > 0.0f || mxon;
     if (routed) {                                     /* every route lands in a per-voice copy of the patch */
-        q_fresh(Qp, P0, core);
-        Q.fcut *= e2z(cut); Q.f2.cut *= e2z(cut);
+        {   int qm = 0;
+            float ec = e2z(cut);
+            if (gran) { if (CE.wave > 0.0f || mxon) qm = QG_G; }
+            else {
+                if (CE.wave > 0.0f) qm |= QG_W;
+                if (mxon) qm |= (mx_grp & 1 ? QG_W | QG_1 : 0) | (mx_grp & 2 ? QG_2 : 0) | (mx_grp & 4 ? QG_4 : 0);
+            }
+            q_fresh(Qp, P0, core, qm);
+            Q.fcut *= ec; Q.f2.cut *= ec;
+        }
         if (Q.o2ratio) Q.fine2 += 100.0f * pit2; else Q.semi2 += pit2;
         Q.fm += fmx;
         if (CE.wave > 0.0f && gran) Q.gr.jitter = fminf(1.0f, Q.gr.jitter + CE.wave * fabsf(X->cy));   /* AGE, granular: the grains stumble */
