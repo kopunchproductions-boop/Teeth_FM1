@@ -87,6 +87,15 @@ void free(void *p)
     b = (blk_t *)((uint8_t *)p - HDR);
     b->next = free_list; free_list = b;
 }
+#ifdef FMX_ARENA
+/* the arena's mark: what lies under it stays (the chain, taken at the start); above it, the effects' states. With all of them
+ * freed (a new sound), the arena goes back to the mark in one piece: the free list does not join neighbours, so changing
+ * between sounds with a delay (128 KB), a reverb (90 KB) and a chorus (32 KB) left it in pieces none of which fitted, and an
+ * effect then played dry */
+static uintptr_t heap_mark;
+void fmx_heap_mark(void) { heap_mark = heap_top ? heap_top : (uintptr_t)fmx_arena; }
+void fmx_heap_release(void) { if (heap_mark) { heap_top = heap_mark; free_list = 0; } }
+#endif
 void *calloc(size_t a, size_t b)
 {
     void *p = malloc(a * b);

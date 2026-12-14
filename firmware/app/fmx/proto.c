@@ -411,6 +411,9 @@ static void os_init(void) { diode_tab_init(); }
 static int g_dos_off;                              /* the distortions run at the base rate (the 2X setting kept, and its latency) */
 static int g_osc_cap = 8;                          /* the oscillators' oversampling at most */
 static int g_uni_cap = 5;                          /* unison voices at most (NU) */
+static int g_clip_cap = 4;                         /* the clipper's oversampling at most (its 1X keeps the antiderivative's smoothing) */
+static int g_disp_cap = 32;                        /* the disperser's stages at most */
+static int g_fx_off;                               /* the last resort: the two effect slots pass the dry sound (EQ and CLIP go on) */
 static inline __attribute__((always_inline)) void hb_push(hb_t *h, float in) { h->p = (h->p + 31) & 31; h->x[h->p] = h->x[h->p + 32] = in; }
 typedef struct {
     hb_t u, d;
@@ -544,6 +547,9 @@ static inline __attribute__((always_inline)) float lpk(float *st, float a, float
  * (the low-passes' coefficients, the powers of the drive, the triodes' bias terms, CHEB's weights, the crusher's steps),
  * worked out when one of those changes rather than every sample: the patch moves them once a block (or a sample, with the
  * matrix on DRIVE: then it costs what it did). The sound is the same, to the float rounding. */
+#ifndef FOLD_BIAS
+#define FOLD_BIAS 0.5f                                  /* FOLD: the bias into the first fold at CHAR 1 */
+#endif
 static FMX_HOT2 void shape_coef(os_t *os, const patch_t *P, float fsr)
 {
     float g = P->drive, ch = P->dchar, *c = os->ck;
@@ -577,7 +583,7 @@ static FMX_HOT2 void shape_coef(os_t *os, const patch_t *P, float fsr)
         c[3] = G1;
         break;
     }
-    case D_FOLD: c[0] = 1.1f * powf(g, 0.9f); c[1] = 1.0f + 0.03f * g; break;
+    case D_FOLD: c[0] = 1.1f * powf(g, 0.9f); c[1] = 1.0f + 0.03f * g; c[2] = FOLD_BIAS * ch * fminf(1.0f, g - 1.0f); c[3] = fold(c[2]); break;
     case D_CHEB: {                                    /* the weights of the odd orders 1..17, normalised */
         float w = logf(g) * (1.0f / 3.4012f), centre = 1.0f + 14.0f * w, norm = 0.0f;
         for (n = 1; n <= 17; n += 2) { float d = ((float)n - centre) * 0.4f; c[n >> 1] = expf(-0.5f * d * d); norm += c[n >> 1]; }
@@ -601,7 +607,8 @@ static FMX_HOT2 void shape_coef(os_t *os, const patch_t *P, float fsr)
 static FMX_HOT float shape(os_t *os, const patch_t *P, float x, float fsr)
 {
     float g = P->drive, ch = P->dchar, u = g * x, *c = os->ck;
-    if (P->dist != os->ckd || g != os->ckg || ch != os->ckch || fsr != os->ckfs) shape_coef(os, P, fsr);
+    if (P->dist != os->ckd || ch != os->ckch || fsr != os->ckfs || fabsf(g - os->ckg) > 0.004f * os->ckg) shape_coef(os, P, fsr);   /* (the matrix on DRIVE moves
+                                                       * it every sample: the coefficients follow it by steps of 0.4 %, not a sample at a time) */
     switch (P->dist) {
     case D_SOFT: return tanhf(u);
     case D_HARD: {      /* After the ProCo RAT: an op-amp with the gain of the drive whose gain is lower below about 40 Hz (the highs
@@ -657,9 +664,15 @@ static FMX_HOT float shape(os_t *os, const patch_t *P, float x, float fsr)
         y = 0.5f * w + 0.5f * (y - lpk(&os->fz[2], c[2], y));
         return 2.2f * dcblock(os, 1, fsr, y);
     }
-    case D_FOLD: {      /* a triangle folder, twice: the drive enters as a power below one, so the first folds come in early and gently, and the top of the range is as before; the second stage's gain rises a little with the drive */
-        float y = fold(c[0] * x);                     /* (c[0] 1.1 g^0.9, c[1] 1 + 0.03 g) */
-        return fold(y * c[1]);
+    case D_FOLD: {      /* a triangle folder, twice: the drive enters as a power below one, so the first folds come in early and gently, and the top of the range is as before; the second stage's gain rises a little with the drive.
+                         * CHAR is a bias into the first fold (none at 0, the most at 1; it comes in with the drive over its first
+                         * octave, so DRIVE 1 is still the dry sound; the DC it makes is taken off). A folder's nature: where the
+                         * saw's jump spans one whole period of the fold (4), the jump vanishes and the wave is a triangle, so the
+                         * highs dip at one drive (about 2 for a voice at full level: 17 dB) and come back past it. The bias
+                         * cannot take that away (any folder's edge passes through nothing at some gain), but it makes the dip
+                         * shallower (13 dB at CHAR 0.5) and CHAR moves it along the drive. */
+        float y = fold(c[0] * x + c[2]) - c[3];       /* (c[0] 1.1 g^0.9, c[1] 1 + 0.03 g, c[2] the bias, c[3] its own fold) */
+        return dcblock(os, 0, fsr, fold(y * c[1]));
     }
     case D_RECT: return 2.0f * fabsf(tanhf(u)) - 1.0f;
     case D_CHEB: {      /* a mix of odd Chebyshev orders of a clipped signal, centred on an order that climbs with the drive:
@@ -1089,6 +1102,30 @@ typedef struct {
 } voice_t;
 
 static void gvoice_on(gvoice_t *v, const gsample_t *s, const gran_p *p, float note, unsigned int seed);
+/* DENORMALS: a filter, an envelope follower or a feedback loop left to ring down sinks, a second or two after the sound has
+ * gone, into numbers so small (under 2^-126) that a floating-point unit may take many times as long on each (on a PC, thirty
+ * times: an effects chain that cost a quarter of a core then wanted all of it, with nothing playing, and the FM-1 hung
+ * until its watchdog reset it). Ravel flushes its voices' decaying state once a block (rv_math.h, fm_flush_n): so does
+ * Teeth now, the voices' filters and shapers here, the effects' in chain_flush. Anything under 2^-50 (about 1e-15, 300 dB
+ * down) goes to zero. */
+static inline __attribute__((always_inline)) void fl_n(float *p, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        union { float f; unsigned u; } b;
+        b.f = p[i];
+        if ((b.u & 0x7F800000u) < 0x26800000u) p[i] = 0.0f;
+    }
+}
+_Static_assert(__builtin_offsetof(filt_t, sv) + sizeof(((filt_t *)0)->sv) - __builtin_offsetof(filt_t, s) == 26 * sizeof(float), "filt_flush: s, lps, fenv, sv in a row");
+_Static_assert(__builtin_offsetof(os_t, fz) + sizeof(((os_t *)0)->fz) - __builtin_offsetof(os_t, dcx) == 21 * sizeof(float), "os_flush: dcx .. fz in a row");
+static void filt_flush(filt_t *f) { fl_n(f->s, 26); f->apx = fabsf(f->apx) < 1e-15f ? 0.0f : f->apx; f->apy = fabsf(f->apy) < 1e-15f ? 0.0f : f->apy; }   /* s[4], lps, fenv, sv[10][2] */
+static void os_flush(os_t *o) { fl_n(&o->dcx, 21); }                       /* dcx, dcy, x1[3], y1[3], lp .. fn2, fz[8] */
+static void voice_flush(voice_t *v)                /* (once a block, by the core that runs it: from the flash, FMX_FAR) */
+{
+    if (v->eng) { filt_flush(&v->gv.fl[0]); filt_flush(&v->gv.fl[1]); os_flush(&v->gv.os); }
+    else { filt_flush(&v->fl[0]); filt_flush(&v->fl[1]); os_flush(&v->os); fl_n(&v->keep[0][0], NU * 4); fl_n(v->pk, 4); }   /* (pk[3], brown) */
+}
 static unsigned g_mxrs = 0x2545f491u;                  /* the RANDOM source's own generator, so that it leaves the noise's alone */
 static inline __attribute__((always_inline)) float mx_rnd(void) { g_mxrs ^= g_mxrs << 13; g_mxrs ^= g_mxrs >> 17; g_mxrs ^= g_mxrs << 5; return (float)(g_mxrs >> 8) / 8388608.0f - 1.0f; }
 
@@ -1815,6 +1852,7 @@ static const patch_t *mx_src;
 static unsigned char mx_used[NMD], mx_dl[NMD];
 static int mx_dn, mx_fx;                              /* mx_fx: some slot goes to an effect */
 static int mx_lfo;                                    /* the LFOs some slot reads (bit 0 LFO 1, bit 1 LFO 2): the others only tick */
+static int mx_grp;                                    /* the groups of destinations some slot goes to (1 oscillators, 2 filters, 4 drive): the others' sums are not applied */
 static unsigned g_mxgen;
 static float g_mdc[2][NMD];
 static chaos_eff_t g_ce;                              /* AGE's depths for the patch: once a block too */
@@ -1822,7 +1860,7 @@ static inline FMX_HOT2 float e2z(float x) { return x != 0.0f ? exp2f(x) : 1.0f; 
 static FMX_HOT2 void mx_prepare(const patch_t *P0)
 {
     int k, j;
-    mxn = 0; mx_on = 0; mx_src = P0; mx_stale = 0; mx_dn = 0; mx_fx = 0; mx_lfo = 0; g_mxgen++;
+    mxn = 0; mx_on = 0; mx_src = P0; mx_stale = 0; mx_dn = 0; mx_fx = 0; mx_lfo = 0; mx_grp = 0; g_mxgen++;
     wzero(mx_used, sizeof mx_used); wzero(g_mdc, sizeof g_mdc);
     chaos_eff(P0, &g_ce);
     for (k = 0; k < NMS; k++)
@@ -1838,6 +1876,13 @@ static FMX_HOT2 void mx_prepare(const patch_t *P0)
             if (!e->amp && !mx_used[e->d]) { mx_used[e->d] = 1; mx_dl[mx_dn++] = e->d; }
             if (e->d >= MD_F1A) mx_fx = 1;
             if (k == MS_LFO1) mx_lfo |= 1; else if (k == MS_LFO2) mx_lfo |= 2;
+            switch (e->amp ? MD_NONE : e->d) {
+            case MD_PW1: case MD_PW2: case MD_WAVE: case MD_LVL1: case MD_LVL2: case MD_NOISE: case MD_AM: case MD_RM:
+            case MD_XM12: case MD_XM21: case MD_DETUNE: mx_grp |= 1; break;
+            case MD_CUT1: case MD_CUT2: case MD_RES1: case MD_RES2: case MD_FBAL: mx_grp |= 2; break;
+            case MD_DRIVE: case MD_DMIX: mx_grp |= 4; break;
+            default: break;
+            }
             mxn++;
         }
 }
@@ -1928,19 +1973,24 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
             Q.pw2 = fminf(0.95f, fmaxf(0.05f, Q.pw2 + 0.45f * w * X->cy));
             Q.wfold = w * (X->cy > 0.0f ? X->cy : 0.0f);
         }
-        if (mxon && !gran) {                          /* (the oscillators', filters' and drive's: the granular engine has its own, below) */
-            float w = md[MD_WAVE];
-            Q.pw1 = fminf(0.95f, fmaxf(0.05f, Q.pw1 + md[MD_PW1] + 0.45f * w));
-            Q.pw2 = fminf(0.95f, fmaxf(0.05f, Q.pw2 + md[MD_PW2] + 0.45f * w));
-            if (w > 0.0f) Q.wfold = fminf(1.0f, Q.wfold + w);
-            Q.lvl1 = fmaxf(0.0f, Q.lvl1 + md[MD_LVL1]); Q.lvl2 = fmaxf(0.0f, Q.lvl2 + md[MD_LVL2]); Q.noise = fmaxf(0.0f, Q.noise + md[MD_NOISE]);
-            Q.am = fminf(fmaxf(Q.am + md[MD_AM], 0.0f), 1.0f); Q.rm = fminf(fmaxf(Q.rm + md[MD_RM], 0.0f), 1.0f);
-            Q.xm12 = fmaxf(0.0f, Q.xm12 + md[MD_XM12]); Q.xm21 = fmaxf(0.0f, Q.xm21 + md[MD_XM21]);
-            Q.detune = fmaxf(0.0f, Q.detune + md[MD_DETUNE]);
-            Q.fcut *= e2z(md[MD_CUT1]); Q.f2.cut *= e2z(md[MD_CUT2]);
-            Q.fres = fminf(fmaxf(Q.fres + md[MD_RES1], 0.0f), 1.0f); Q.f2.res = fminf(fmaxf(Q.f2.res + md[MD_RES2], 0.0f), 1.0f);
-            Q.bal1 = fminf(fmaxf(Q.bal1 + md[MD_FBAL], 0.0f), 1.0f); Q.bal2 = fminf(fmaxf(Q.bal2 + md[MD_FBAL], 0.0f), 1.0f); Q.baln = fminf(fmaxf(Q.baln + md[MD_FBAL], 0.0f), 1.0f);
-            Q.drive = fminf(fmaxf(Q.drive * e2z(5.0f * md[MD_DRIVE]), 1.0f), 30.0f); Q.mix = fminf(fmaxf(Q.mix + md[MD_DMIX], 0.0f), 1.0f);
+        if (mxon && !gran) {                          /* (the oscillators', filters' and drive's: the granular engine has its own, below;
+                                                       * only the groups some slot goes to: the others' sums are all 0) */
+            if (mx_grp & 1) {
+                float w = md[MD_WAVE];
+                Q.pw1 = fminf(0.95f, fmaxf(0.05f, Q.pw1 + md[MD_PW1] + 0.45f * w));
+                Q.pw2 = fminf(0.95f, fmaxf(0.05f, Q.pw2 + md[MD_PW2] + 0.45f * w));
+                if (w > 0.0f) Q.wfold = fminf(1.0f, Q.wfold + w);
+                Q.lvl1 = fmaxf(0.0f, Q.lvl1 + md[MD_LVL1]); Q.lvl2 = fmaxf(0.0f, Q.lvl2 + md[MD_LVL2]); Q.noise = fmaxf(0.0f, Q.noise + md[MD_NOISE]);
+                Q.am = fminf(fmaxf(Q.am + md[MD_AM], 0.0f), 1.0f); Q.rm = fminf(fmaxf(Q.rm + md[MD_RM], 0.0f), 1.0f);
+                Q.xm12 = fmaxf(0.0f, Q.xm12 + md[MD_XM12]); Q.xm21 = fmaxf(0.0f, Q.xm21 + md[MD_XM21]);
+                Q.detune = fmaxf(0.0f, Q.detune + md[MD_DETUNE]);
+            }
+            if (mx_grp & 2) {
+                Q.fcut *= e2z(md[MD_CUT1]); Q.f2.cut *= e2z(md[MD_CUT2]);
+                Q.fres = fminf(fmaxf(Q.fres + md[MD_RES1], 0.0f), 1.0f); Q.f2.res = fminf(fmaxf(Q.f2.res + md[MD_RES2], 0.0f), 1.0f);
+                Q.bal1 = fminf(fmaxf(Q.bal1 + md[MD_FBAL], 0.0f), 1.0f); Q.bal2 = fminf(fmaxf(Q.bal2 + md[MD_FBAL], 0.0f), 1.0f); Q.baln = fminf(fmaxf(Q.baln + md[MD_FBAL], 0.0f), 1.0f);
+            }
+            if (mx_grp & 4) { Q.drive = fminf(fmaxf(Q.drive * e2z(5.0f * md[MD_DRIVE]), 1.0f), 30.0f); Q.mix = fminf(fmaxf(Q.mix + md[MD_DMIX], 0.0f), 1.0f); }
         }
         if (mxon && gran) {
             {                               /* the granular engine's destinations, and the filter and drive ones on its own section */
@@ -4102,13 +4152,16 @@ static inline FMX_HOT2 float dl_read(const float *b, int w, float d)
  * a second, faster, shallower LFO added to the first (the ensemble shimmer of a string machine); TONE is a low-pass on
  * the wet signal, taking the top off what comes back (what the old bucket-brigade chips did). */
 typedef struct { float rate, depth, delay, spread, mix, fast, fastrate, tone; int voices; } chorus_p;
-typedef struct { float buf[2][DLN]; int w; float ph, fph, lp[2]; float lv[2][4], ld[2][4]; int cr; } chorus_t;   /* lv, ld: the voices' sweeps on a ramp, a target every CR samples */
+typedef struct { float buf[2][DLN]; int w; float ph, fph, lp[2]; float lv[2][4], ld[2][4]; int cr; float ltone, ka; } chorus_t;   /* lv, ld: the voices' sweeps on a ramp, a target every CR samples */
 
 static FMX_HOT2 void chorus_proc(chorus_t *c, const chorus_p *p, float inl, float inr, float *outl, float *outr)
 {
     float in[2] = {inl, inr}, o[2];
     int ch, v, n = p->voices < 1 ? 1 : p->voices > 4 ? 4 : p->voices;
-    float a = 1.0f - expf(-TWO_PI * p->tone / FS), norm = 1.0f / sqrtf((float)n), dsm = FS * 0.001f;
+    static const float nrm[5] = {1.0f, 1.0f, 0.70710678f, 0.57735027f, 0.5f};   /* 1 / sqrt(voices) */
+    float a, norm = nrm[n], dsm = FS * 0.001f;
+    if (p->tone != c->ltone || c->ka == 0.0f) { c->ltone = p->tone; c->ka = 1.0f - expf(-TWO_PI * p->tone / FS); }   /* (not an expf a sample) */
+    a = c->ka;
     c->w = (c->w + 1) & (DLN - 1);
     c->buf[0][c->w] = inl; c->buf[1][c->w] = inr;
     if (--c->cr < 0) {
@@ -4210,7 +4263,7 @@ static inline FMX_HOT2 short dl_q(float v)
     return (short)(v + (v < 0.0f ? -0.5f : 0.5f));
 }
 typedef struct { float tl, tr, fb, cross, damp, hp, sat, wob, wobrate, flut, flutrate, mix; int ppbal; } delay_p;   /* ppbal: even out a ping-pong's sides */
-typedef struct { int n, w; float tsm[2], lp[2], hpl[2], ph1, ph2; int cr; float al, ah, mv, md; short buf[]; } delay_t;   /* cr, al, ah, mv, md: the filters and the wobble at the control rate */   /* buf: n samples a side, left then right */
+typedef struct { int n, w; float tsm[2], lp[2], hpl[2], ph1, ph2; int cr; float al, ah, mv, md, lfb, lcr, ppk; short buf[]; } delay_t;   /* cr, al, ah, mv, md: the filters and the wobble at the control rate */   /* buf: n samples a side, left then right */
 static delay_t *delay_new(void)
 {
     int n;
@@ -4271,7 +4324,9 @@ static FMX_HOT void delay_proc(delay_t *dl, const delay_p *p, float inl, float i
     if (p->ppbal && p->cross > 0.0f && p->fb > 0.01f) {   /* PING-PONG BALANCE: the first echo is on the left and each crossing loses FB, so
                                                           * the left echoes ran 1/FB louder than the right ones; sqrt(FB) off the left and onto
                                                           * the right makes each left-right pair of echoes equal */
-        float k = powf(p->fb, 0.5f * p->cross);
+        float k;
+        if (p->fb != dl->lfb || p->cross != dl->lcr || dl->ppk == 0.0f) { dl->lfb = p->fb; dl->lcr = p->cross; dl->ppk = powf(p->fb, 0.5f * p->cross); }   /* (not a powf a sample) */
+        k = dl->ppk;
         tap[0] *= k; tap[1] *= fminf(1.0f / k, 4.0f);
     }
     for (c = 0; c < 2; c++) o[c] = in[c] + p->mix * tap[c];
@@ -4485,7 +4540,7 @@ static void run_fxreverb(const char *dir)
  * a gentle, wide delay, a high Q a narrow, longer one), LFO and RATE sweep FREQ by an amount in octaves, MIX blends with the dry. */
 #define DPN 32
 typedef struct { float freq, pinch, stages, width, lfo, rate, mix; } disperser_p;
-typedef struct { float z1[DPN], z2[DPN], ph; float c1[DPN], c2[DPN]; int cnt; float e3[DPN], lpinch; int ln; } disperser_t;   /* e3: each stage's place, 2^(3v), kept while STAGES and PINCH stay */   /* c1, c2: the allpasses' a1, a2, worked out every 16 samples */
+typedef struct { float z1[DPN], z2[DPN], ph; float c1[DPN], c2[DPN]; int cnt; float e3[DPN], lpinch; int ln; float lfc, lw; } disperser_t;   /* e3: each stage's place, 2^(3v), kept while STAGES and PINCH stay */   /* c1, c2: the allpasses' a1, a2, worked out every 16 samples */
 
 static FMX_HOT2 void disperser_coef(disperser_t *d, const disperser_p *p, int n)
 {   /* the coefficients: every 16 samples (the sweep's LFO is slow) */
@@ -4498,10 +4553,12 @@ static FMX_HOT2 void disperser_coef(disperser_t *d, const disperser_p *p, int n)
             float v = (u < 0 ? -1.0f : 1.0f) * powf(fabsf(u), 1.0f + 5.0f * p->pinch);   /* pinch bunches toward 0 */
             d->e3[k] = exp2f(3.0f * v);
         }
-        d->ln = n; d->lpinch = p->pinch;
+        d->ln = n; d->lpinch = p->pinch; d->lfc = 0.0f;   /* (the stages moved: the coefficients anew) */
     }
     {
-        float fc = p->freq * exp2f(p->lfo * sinf(TWO_PI * d->ph));
+        float fc = p->lfo != 0.0f ? p->freq * exp2f(p->lfo * sinf(TWO_PI * d->ph)) : p->freq;
+        if (fc == d->lfc && p->width == d->lw && d->lfc > 0.0f) return;   /* (no sweep, nothing moved: the same coefficients) */
+        d->lfc = fc; d->lw = p->width;
         for (k = 0; k < n; k++) {
             float f = fc * d->e3[k], w0, al, a0i;
             if (f > 0.45f * FS) f = 0.45f * FS;
@@ -4512,7 +4569,7 @@ static FMX_HOT2 void disperser_coef(disperser_t *d, const disperser_p *p, int n)
         }
     }
 }
-static inline __attribute__((always_inline)) int disp_n(const disperser_p *p) { int n = (int)p->stages; return n < 1 ? 1 : n > DPN ? DPN : n; }
+static inline __attribute__((always_inline)) int disp_n(const disperser_p *p) { int n = (int)p->stages, m = g_disp_cap < DPN ? g_disp_cap : DPN; return n < 1 ? 1 : n > m ? m : n; }
 static FMX_HOT2 float disperser_run(disperser_t *d, const disperser_t *c, const disperser_p *p, int n, float in)
 {   /* d's allpasses with c's coefficients (both sides share the left's) */
     int k;
@@ -4702,7 +4759,7 @@ typedef struct { float depth, time, up, down, xlo, xhi, glo, gmid, ghi, out, pun
 typedef struct { bq_c lp1, hp1, lp2, hp2, ap2; bq_s s[2][9]; float pw[3], pk[3], pkc[3], g[3], g2[3], gr[3], xlo, xhi; int cnt; float gl[3], gl0[3];
                  float gh[3][OTT_LA], box[3][OTT_LA], bsum[3], dl[2][3][OTT_LA]; int li, linit;
                  float qv[3][OTT_LA]; unsigned qt[3][OTT_LA]; int qh[3], qn[3]; unsigned tick;   /* the running minimum: a queue of rising values */
-                 float cts, kpw[3], kpk[3]; } ott_t;   /* the followers' coefficients, kept while TIME stays */
+                 float cts, kpw[3], kpk[3], kca[3], kcr[3]; float lout, og; int mono; } ott_t;   /* the followers' and the gains' coefficients, kept while TIME stays; OUT's gain; mono: how long both sides have been alike */
 
 static FMX_HOT2 void ott_set(ott_t *o, float xlo, float xhi)
 {
@@ -4747,8 +4804,7 @@ static FMX_HOT2 void ott_ctrl(ott_t *o, const ott_p *p, int jump)
     for (k = 0; k < 3; k++) {
         float t = ott_curve(p, k, 10.0f * log10f(o->pw[k] + 1e-14f));
         float tc = ott_curve(p, k, 20.0f * log10f(o->pk[k] + 1e-7f) - 12.0f) + (p->punch < 0.0f ? 0.0f : p->punch > 6.0f ? 6.0f : p->punch);   /* PUNCH ceiling */
-        float ca = 1.0f - expf(-1000.0f * OTT_BLK / (0.5f * att[k] * ts * FS));          /* two stages of half the time each */
-        float cr = 1.0f - expf(-1000.0f * OTT_BLK / (0.5f * rel[k] * ts * FS));
+        float ca = o->kca[k], cr = o->kcr[k];                     /* (worked out in ott_proc when TIME moves) */
         o->g[k] += (t < o->g[k] ? ca : cr) * (t - o->g[k]);
         o->g2[k] += (o->g[k] < o->g2[k] ? ca : cr) * (o->g[k] - o->g2[k]);
         if (o->g[k] > tc) o->g[k] = tc;
@@ -4764,10 +4820,21 @@ static FMX_HOT void ott_proc(ott_t *o, const ott_p *p, float inl, float inr, flo
 {
     static const float rms_ms[3] = {40.0f, 20.0f, 10.0f};       /* averaging of the power, per band */
     static const float rel[3] = {282.0f, 282.0f, 132.0f};
-    float in[2] = {inl, inr}, b[2][3], og = exp2f(p->out * 0.16609640f), gl[3], fr, ts = p->time < 0.1f ? 0.1f : p->time;
-    int c, k, jump = 0;
+    float in[2] = {inl, inr}, b[2][3], og, gl[3], fr, ts = p->time < 0.1f ? 0.1f : p->time;
+    int c, k, jump = 0, nc;
     if (o->xlo != p->xlo || o->xhi != p->xhi) ott_set(o, p->xlo, p->xhi);
-    for (c = 0; c < 2; c++) {
+    if (p->out != o->lout || o->og == 0.0f) { o->lout = p->out; o->og = exp2f(p->out * 0.16609640f); }
+    og = o->og;
+    /* MONO: the voices' sum is mono, and so is what an EQ, a clipper or a disperser make of it: with both sides alike for 2048
+     * samples (46 ms, the crossovers' memory long gone), the left's bands serve both, and the right's state takes the left's
+     * when the two part again (a third of the effect's time, the half of it that is the band split) */
+    if (inl == inr) { if (o->mono < 2048) o->mono++; }
+    else {
+        if (o->mono >= 2048) { wcpy(o->s[1], o->s[0], sizeof o->s[0]); wcpy(o->dl[1], o->dl[0], sizeof o->dl[0]); }
+        o->mono = 0;
+    }
+    nc = o->mono >= 2048 ? 1 : 2;
+    for (c = 0; c < nc; c++) {
         bq_s *s = o->s[c];
         float x = in[c], lo, r;
         lo = bq_run(&o->lp1, &s[1], bq_run(&o->lp1, &s[0], x));
@@ -4776,8 +4843,14 @@ static FMX_HOT void ott_proc(ott_t *o, const ott_p *p, float inl, float inr, flo
         b[c][2] = bq_run(&o->hp2, &s[7], bq_run(&o->hp2, &s[6], r));
         b[c][0] = bq_run(&o->ap2, &s[8], lo);
     }
+    if (nc == 1) { b[1][0] = b[0][0]; b[1][1] = b[0][1]; b[1][2] = b[0][2]; }
     if (ts != o->cts) {                                          /* (the followers' coefficients: only when TIME moves) */
-        for (k = 0; k < 3; k++) { o->kpw[k] = 1.0f - expf(-1000.0f / (rms_ms[k] * FS)); o->kpk[k] = 1.0f - expf(-1000.0f / (rel[k] * ts * FS)); }
+        static const float att[3] = {47.8f, 22.4f, 13.5f};      /* (ott_ctrl's gains: ms) */
+        for (k = 0; k < 3; k++) {
+            o->kpw[k] = 1.0f - expf(-1000.0f / (rms_ms[k] * FS)); o->kpk[k] = 1.0f - expf(-1000.0f / (rel[k] * ts * FS));
+            o->kca[k] = 1.0f - expf(-1000.0f * OTT_BLK / (0.5f * att[k] * ts * FS));     /* two stages of half the time each */
+            o->kcr[k] = 1.0f - expf(-1000.0f * OTT_BLK / (0.5f * rel[k] * ts * FS));
+        }
         o->cts = ts;
     }
     for (k = 0; k < 3; k++) {
@@ -4814,7 +4887,8 @@ static FMX_HOT void ott_proc(ott_t *o, const ott_p *p, float inl, float inr, flo
         o->bsum[k] += mn - o->box[k][o->li];
         o->box[k][o->li] = mn;
         gl[k] = o->bsum[k] * (1.0f / OTT_LA);
-        for (c = 0; c < 2; c++) { float d = o->dl[c][k][o->li]; o->dl[c][k][o->li] = b[c][k]; b[c][k] = d; }   /* the audio, 66 samples late */
+        for (c = 0; c < nc; c++) { float d = o->dl[c][k][o->li]; o->dl[c][k][o->li] = b[c][k]; b[c][k] = d; }   /* the audio, 66 samples late */
+        if (nc == 1) b[1][k] = b[0][k];
     }
     o->li = (o->li + 1) % OTT_LA; o->tick++;
     o->cnt = (o->cnt + 1) % OTT_BLK;
@@ -5064,42 +5138,92 @@ static void eq_default(eq_p *p) { p->lf = 120.0f; p->lg = 0.0f; p->mf = 1000.0f;
  * stays under it, and a plain clip at the ceiling catches what is left (rarely anything: a clip at the base rate brings the
  * aliasing of a hard corner back, so it should not be what does the work). */
 typedef struct { float drive, ceiling, knee; int os, truepeak; } clip_p;
-typedef struct { hb_t up[2][2], dn[2][2]; long nsafe, nover; } clip_t;
+typedef struct { hb_t up[2][2], dn[2][2]; long nsafe, nover;
+                 float ld, lc, lk; int los, ltp, osn; float g, c, ci, w;   /* the settings last seen, and what follows from them (no powf a sample) */
+                 float ax[2], aF[2];                                       /* the antiderivative's last input and value, each side */
+                 int mono; } clip_t;                                       /* how long the two sides have had the same input (32: the left's work serves both) */
 
-static inline FMX_HOT2 float clip_curve(float x, float c, float knee)
+/* THE CURVE'S ANTIDERIVATIVE (first-order antiderivative anti-aliasing): instead of the curve at each sample, its mean over
+ * the straight line from the last input to this one, (F(x1) - F(x0)) / (x1 - x0). A hard corner then makes far less aliasing
+ * at the same rate (about what twice the rate did), for a division a sample, and the result never passes the ceiling. Half
+ * a sample late. F of the curve below: a^2/2 under the knee, a^2/2 - d^3/(12w) in it (d from its start), then c a less a
+ * constant. */
+static inline FMX_HOT2 float clip_F(float x, float c, float w)
 {
-    float a = fabsf(x), w = 0.5f * c * (knee < 0.0f ? 0.0f : knee > 1.0f ? 1.0f : knee), y;
-    if (w <= 0.0f) y = a > c ? c : a;
-    else if (a <= c - w) y = a;
+    float a = fabsf(x), d;
+    if (a <= c - w) return 0.5f * a * a;
+    if (a < c + w) { d = a - (c - w); return 0.5f * a * a - d * d * d / (12.0f * w); }
+    return c * (a - c - w) + 0.5f * (c + w) * (c + w) - (2.0f / 3.0f) * w * w;
+}
+static inline FMX_HOT2 float clip_curve_w(float x, float c, float w)
+{
+    float a = fabsf(x), y;
+    if (a <= c - w) y = a;
     else if (a >= c + w) y = c;
     else { float d = a - (c - w); y = a - d * d / (4.0f * w); }
     return x < 0.0f ? -y : y;
 }
-static FMX_HOT2 float clip_os(clip_t *cl, int ch, int lvl, int n, float x, float c, float knee)
+static inline FMX_HOT2 float clip_curve(float x, float c, float knee) { return clip_curve_w(x, c, 0.5f * c * (knee < 0.0f ? 0.0f : knee > 1.0f ? 1.0f : knee)); }
+static inline FMX_HOT2 float clip_aa(clip_t *cl, int ch, float x)
+{
+    float x0 = cl->ax[ch], F1 = clip_F(x, cl->ci, cl->w), dx = x - x0, y;
+    if (fabsf(dx) > 1e-3f) y = (F1 - cl->aF[ch]) / dx;
+    else y = clip_curve_w(0.5f * (x + x0), cl->ci, cl->w);
+    cl->ax[ch] = x; cl->aF[ch] = F1;
+    return y;
+}
+static FMX_HOT2 float clip_os(clip_t *cl, int ch, int lvl, int n, float x)
 {   /* x at the rate of this level, n the oversampling still to do below it */
-    float a, b;
-    if (n <= 1) return clip_curve(x, c, knee);
-    float u0, u1;
+    float a, b, u0, u1;
+    if (n <= 1) return clip_aa(cl, ch, x);
     hb_up(&cl->up[ch][lvl], lvl, x, &u0, &u1);
-    a = clip_os(cl, ch, lvl + 1, n / 2, u0, c, knee);
-    b = clip_os(cl, ch, lvl + 1, n / 2, u1, c, knee);
+    a = clip_os(cl, ch, lvl + 1, n / 2, u0);
+    b = clip_os(cl, ch, lvl + 1, n / 2, u1);
     return hb_dn(&cl->dn[ch][lvl], lvl, a, b);
 }
+/* the clip's settings, worked out when they change (they move once a block at most, with the matrix on CLIP DRIVE) */
+static void clip_set(clip_t *cl, const clip_p *p, int os)   /* (from the flash: FMX_FAR) */
+{
+    cl->ld = p->drive; cl->lc = p->ceiling; cl->lk = p->knee; cl->los = os; cl->ltp = p->truepeak;
+    cl->g = FMX_FAR(powf)(10.0f, fminf(fmaxf(p->drive, 0.0f), 24.0f) / 20.0f);    /* (the RAM's powf, from the flash: through a pointer) */
+    cl->c = FMX_FAR(powf)(10.0f, fminf(fmaxf(p->ceiling, -12.0f), 0.0f) / 20.0f);
+    cl->ci = p->truepeak && os > 1 ? cl->c * 0.9016f : cl->c;   /* TRUE PEAK: the oversampled clip works 0.9 dB under the ceiling, so the
+                                                                 * downsampling filter's ringing (about +0.8 dB) stays under it */
+    cl->w = 0.5f * cl->ci * (p->knee < 0.0f ? 0.0f : p->knee > 1.0f ? 1.0f : p->knee);
+    if (os != cl->osn) { wzero(cl->up, sizeof cl->up); wzero(cl->dn, sizeof cl->dn); cl->osn = os; cl->mono = 0; }   /* (another rate: fresh filters) */
+}
+/* OS: 1X is the antiderivative at the base rate (less aliasing than the plain 2X was); 2X and 4X oversample around it (2X
+ * with it aliases less than the plain 4X did, at a third of its cost: the default now). The guard's relief takes it to 1X. Mono in
+ * (the effects before it left both sides alike, as the voices' sum is): the left's work serves both, and the right's filters
+ * take the left's state as soon as the two part. */
 static FMX_HOT2 void clip_proc(clip_t *cl, const clip_p *p, float inl, float inr, float *outl, float *outr)
 {
-    float g = powf(10.0f, fminf(fmaxf(p->drive, 0.0f), 24.0f) / 20.0f), c = powf(10.0f, fminf(fmaxf(p->ceiling, -12.0f), 0.0f) / 20.0f);
-    int os = p->os >= 4 ? 4 : p->os >= 2 ? 2 : 1;
-    float ci = p->truepeak && os > 1 ? c * 0.9016f : c;   /* TRUE PEAK: the oversampled clip works 0.9 dB under the ceiling, so the
-                                                          * downsampling filter's ringing (about +0.8 dB) stays under it */
-    float y[2] = {clip_os(cl, 0, 0, os, g * inl, ci, p->knee), clip_os(cl, 1, 0, os, g * inr, ci, p->knee)};
-    cl->nover += (fabsf(g * inl) > ci * (1.0f - 0.5f * p->knee)) + (fabsf(g * inr) > ci * (1.0f - 0.5f * p->knee));   /* samples into the bend */
+    int os = p->os >= 4 ? 4 : p->os >= 2 ? 2 : 1, k;
+    float y[2], g, lim;
+    if (os > g_clip_cap) os = g_clip_cap;
+    if (p->drive != cl->ld || p->ceiling != cl->lc || p->knee != cl->lk || os != cl->los || p->truepeak != cl->ltp) FMX_FAR(clip_set)(cl, p, os);
+    g = cl->g; lim = cl->ci * (1.0f - 0.5f * p->knee);
+    if (inl == inr && cl->mono >= 32) {               /* both sides alike for 32 samples: their filters' histories are the same, */
+        y[0] = y[1] = clip_os(cl, 0, 0, os, g * inl); /* so the left's work serves both (the right's is not kept meanwhile) */
+        cl->nover += 2 * (fabsf(g * inl) > lim);
+    } else {
+        if (inl != inr) {
+            if (cl->mono >= 32) {                     /* the two part: the right takes up where the left is */
+                wcpy(cl->up[1], cl->up[0], sizeof cl->up[0]); wcpy(cl->dn[1], cl->dn[0], sizeof cl->dn[0]);
+                cl->ax[1] = cl->ax[0]; cl->aF[1] = cl->aF[0];
+            }
+            cl->mono = 0;
+        } else cl->mono++;
+        y[0] = clip_os(cl, 0, 0, os, g * inl); y[1] = clip_os(cl, 1, 0, os, g * inr);
+        cl->nover += (fabsf(g * inl) > lim) + (fabsf(g * inr) > lim);   /* samples into the bend */
+    }
     if (p->truepeak) {                                /* and a plain clip at the ceiling as a safety net, which should hardly ever act */
-        int k;
+        float c = cl->c;
         for (k = 0; k < 2; k++) if (fabsf(y[k]) > c) { y[k] = y[k] > 0.0f ? c : -c; cl->nsafe++; }
     }
     *outl = y[0]; *outr = y[1];
 }
-static void clip_default(clip_p *p) { p->drive = 0.0f; p->ceiling = 0.0f; p->knee = 0.0f; p->os = 4; p->truepeak = 1; }
+static void clip_default(clip_p *p) { p->drive = 0.0f; p->ceiling = 0.0f; p->knee = 0.0f; p->os = 2; p->truepeak = 1; }
 
 /* writes a set of stereo takes of one source at one rms, the loudest all of them reach without clipping */
 static void write_set(const char *dir, const char *const *names, float **L, float **R, int k, int n)
@@ -5289,6 +5413,7 @@ static void fxslot_new(fxslot_t *s, const fxslot_p *p)   /* a new effect in the 
 static FMX_HOT void fxslot_run(fxslot_t *s, const fxslot_p *p, float inl, float inr, float *outl, float *outr)
 {
     if (s->type != p->type) FMX_FAR(fxslot_new)(s, p);
+    if (g_fx_off) { *outl = inl; *outr = inr; return; }   /* (the guard's last resort: see fmx_synth.c) */
     if (!(s->ch || s->dl || s->rv || (s->dp[0] && s->dp[1]) || s->ot)) { *outl = inl; *outr = inr; return; }   /* no memory for it: dry */
     switch (p->type) {
     case FX_CHORUS: chorus_proc(s->ch, &p->ch, inl, inr, outl, outr); break;
@@ -5300,6 +5425,22 @@ static FMX_HOT void fxslot_run(fxslot_t *s, const fxslot_p *p, float inl, float 
     }
 }
 
+/* the effects' decaying state, flushed before it reaches the denormals (see fl_n): once a block, from fx_run */
+static void chain_flush(chain_t *c)                /* (from the flash: FMX_FAR) */
+{
+    int k;
+    for (k = 0; k < 2; k++) {
+        fxslot_t *s = &c->fx[k];
+        if (s->ch) fl_n(s->ch->lp, 2);
+        if (s->dl) { fl_n(s->dl->lp, 2); fl_n(s->dl->hpl, 2); }
+        if (s->rv) { fl_n(s->rv->lp, 8); fl_n(s->rv->lo, 8); }
+        if (s->dp[0]) { fl_n(s->dp[0]->z1, DPN); fl_n(s->dp[0]->z2, DPN); }
+        if (s->dp[1]) { fl_n(s->dp[1]->z1, DPN); fl_n(s->dp[1]->z2, DPN); }
+        if (s->ot) { fl_n(&s->ot->s[0][0].z1, 2 * 9 * 2); fl_n(s->ot->pw, 3); fl_n(s->ot->pk, 3); fl_n(&s->ot->dl[0][0][0], 2 * 3 * OTT_LA); }
+    }
+    fl_n(&c->eq.s[0][0].z1, 2 * 3 * 2);
+    fl_n(&c->ap[0][0][0].z1, 3 * 2 * 2 * 2);
+}
 static inline FMX_HOT2 float lat_line(chain_t *c, int k, int ch, float x, int d)
 {   /* a delay of d samples (0..OTT_LA) on line k; the write index moves once per sample in chain_proc */
     float y;
