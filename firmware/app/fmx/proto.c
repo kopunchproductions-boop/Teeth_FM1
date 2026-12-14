@@ -441,19 +441,22 @@ static inline __attribute__((always_inline)) float hb_even(hb_t *h, const hbd_t 
     }
     return s;
 }
-static inline FMX_HOT2 void hb_up(hb_t *h, int lvl, float in, float *y0, float *y1)
+static inline __attribute__((always_inline)) void hb_up_i(hb_t *h, int lvl, float in, float *y0, float *y1)
 {   /* 2x up: the two outputs of a zero-stuffed 2*in */
     const hbd_t *d = &HBD[lvl];
     *y0 = 2.0f * hb_even(h, d, in);
     *y1 = h->x[h->p + (d->nh / 2 - 1)];              /* 2 x the centre (1/2), at its delay */
 }
-static FMX_HOT float hb_dn(hb_t *h, int lvl, float a, float b)
+static inline __attribute__((always_inline)) float hb_dn_i(hb_t *h, int lvl, float a, float b)
 {   /* 2x down: a then b in, one out */
     const hbd_t *d = &HBD[lvl];
     h->q = (h->q + 15) & 15;
     h->a[h->q] = a;
     return 0.5f * h->a[(h->q + d->nh / 2 - 1) & 15] + hb_even(h, d, b);
 }
+/* (as calls, for the oscillators' and the clipper's levels; the distortion's 2X has them inline: test18) */
+static inline FMX_HOT2 void hb_up(hb_t *h, int lvl, float in, float *y0, float *y1) { hb_up_i(h, lvl, in, y0, y1); }
+static FMX_HOT float hb_dn(hb_t *h, int lvl, float a, float b) { return hb_dn_i(h, lvl, a, b); }
 static void diode_tab_init(void);
 /* the unison's level, 1 / sqrt(n), as the division by sqrt(n) it always was: the square roots worked out once, by the same
  * sqrtf (on the FM-1 a sqrtf is three divisions, and osc_step took one every sample) */
@@ -670,11 +673,16 @@ static FMX_HOT2 void shape_coef(os_t *os, const patch_t *P, float fsr)
 
 /* The shapers. G is the drive (1 to 30), CH the character control (0 to 1) of the ones that have one. fsr is the
  * rate the shaper runs at (the oversampled rate), because some of the stages have memory. */
+static inline __attribute__((always_inline)) void shape_chk(os_t *os, const patch_t *P, float fsr)
+{   /* the shaper's coefficients, anew when its type, CHARACTER or rate changed, or DRIVE by more than 0.4 % (the matrix on DRIVE
+     * moves it every sample: the coefficients follow it by steps of 0.4 %, not a sample at a time) */
+    float g = P->drive;
+    if (P->dist != os->ckd || P->dchar != os->ckch || fsr != os->ckfs || fabsf(g - os->ckg) > 0.004f * os->ckg) shape_coef(os, P, fsr);
+}
 static FMX_HOT float shape(os_t *os, const patch_t *P, float x, float fsr)
 {
     float g = P->drive, ch = P->dchar, u = g * x, *c = os->ck;
-    if (P->dist != os->ckd || ch != os->ckch || fsr != os->ckfs || fabsf(g - os->ckg) > 0.004f * os->ckg) shape_coef(os, P, fsr);   /* (the matrix on DRIVE moves
-                                                       * it every sample: the coefficients follow it by steps of 0.4 %, not a sample at a time) */
+    shape_chk(os, P, fsr);
     switch (P->dist) {
     case D_SOFT: return tanhf(u);
     case D_HARD: {      /* After the ProCo RAT: an op-amp with the gain of the drive whose gain is lower below about 40 Hz (the highs
@@ -756,6 +764,29 @@ static FMX_HOT float shape(os_t *os, const patch_t *P, float x, float fsr)
     }
 }
 
+/* the 2X's two samples through the shaper (dist_proc), y0 then y1 as two calls of shape would make them, in one call: the
+ * type's test once, and SOFT and FOLD (the presets' 2X shapers) without a call a sample (test18) */
+static FMX_HOT2 void shape2(os_t *os, const patch_t *P, float u0, float u1, float fsr, float *y0, float *y1)
+{
+    if (P->dist == D_SOFT) {
+        float g = P->drive;
+        shape_chk(os, P, fsr);
+        *y0 = tanhf(g * u0);
+        *y1 = tanhf(g * u1);
+    } else if (P->dist == D_FOLD) {
+        const float *c = os->ck;
+        float y;
+        shape_chk(os, P, fsr);
+        y = fold(c[0] * u0 + c[2]) - c[3];
+        *y0 = dcblock(os, 0, fsr, fold(y * c[1]));
+        y = fold(c[0] * u1 + c[2]) - c[3];
+        *y1 = dcblock(os, 0, fsr, fold(y * c[1]));
+    } else {
+        *y0 = shape(os, P, u0, fsr);
+        *y1 = shape(os, P, u1, fsr);
+    }
+}
+
 /* The crusher works at the base rate, whatever the oversampling: bit depth falls from 10 to under 2 as the drive rises, and
  * CH sets how far the sample rate falls (held samples). There is no softening and no dither. */
 static FMX_HOT2 float crush(os_t *os, const patch_t *P, float x)
@@ -802,10 +833,9 @@ static FMX_HOT float dist_proc(const patch_t *P, os_t *os, float x)
         return os->wet[(os->dw - (HBD[0].nh - 1)) & 31];
     } else {
         float u0, u1, y0, y1;
-        hb_up(&os->u, 0, x, &u0, &u1);
-        y0 = shape(os, P, u0, 2.0f * FS);
-        y1 = shape(os, P, u1, 2.0f * FS);
-        y = hb_dn(&os->d, 0, y0, y1);
+        hb_up_i(&os->u, 0, x, &u0, &u1);
+        shape2(os, P, u0, u1, 2.0f * FS, &y0, &y1);
+        y = hb_dn_i(&os->d, 0, y0, y1);
         /* the 2x up and down cost 29 samples (half of each filter's 58 taps at 2x): the dry signal waits as long, or a
          * MIX below 1 would comb the two (a notch at 1.5 kHz; with the 127-tap filters before, at 350 Hz) */
         os->dw = (os->dw + 1) & 31;
@@ -1792,6 +1822,50 @@ static void gfilt_default(filt_p *f)
  * place. Walking all 24 places and skipping the silent ones was a quarter of a dense cloud's time. g_grmax: how many grains
  * a voice may have at once (the guard lowers it before it cuts a voice). */
 static int g_grmax = GRN;
+/* the grains' sum for a sample (gvoice_grains): one loop round a grain, the way a grain that goes on falls straight back to
+ * the top (test18: the old loop took three jumps there); shaped: a constant, so the window's SHAPE is tested once a sample */
+static inline __attribute__((always_inline)) float grains_mix(gvoice_t *v, const gsample_t *s, const gran_p *p, const int shaped)
+{
+    const float shp = p->shape, fade = 0.5f - 0.45f * shp, ifade = 1.0f / fade;   /* (SHAPE's fades: worked out once a sample, not once a grain) */
+    const short *pcm = s->pcm;
+    grain_t *g = v->g, *ge = v->g + v->active, *gc = v->g + (g_grmax < GRN ? g_grmax : GRN);
+    float out = 0.0f;
+    while (g < ge) {
+        float ph, w;
+        w = 0.5f - 0.5f * g->wc;                                    /* Hann */
+        { float c = g->wc * g->rc - g->ws * g->rs; g->ws = g->wc * g->rs + g->ws * g->rc; g->wc = c; }
+        if (shaped) {                                              /* toward a trapezoid with short fades */
+            float tz, sx, z;
+            ph = (float)g->age * g->il;
+            tz = ph < fade ? ph * ifade : (ph > 1.0f - fade ? (1.0f - ph) * ifade : 1.0f);
+            /* 0.5 - 0.5 cos(pi tz) = 0.5 + 0.5 sin(pi (tz - 1/2)), the sine by its series to the 9th power (within 4e-6):
+             * a cosine a grain and a sample was most of a dense cloud's time */
+            sx = PI_F * (tz - 0.5f); z = sx * sx;
+            tz = 0.5f + 0.5f * sx * (1.0f + z * (-1.0f / 6.0f + z * (1.0f / 120.0f + z * (-1.0f / 5040.0f + z * (1.0f / 362880.0f)))));
+            w = (1.0f - shp) * w + shp * tz;
+        }
+        if (LIKELY(g->in && pcm)) {                                 /* inside the sample: the same cubic read, without the loop's checks */
+            int i = (int)g->pos;
+            const short *q = pcm + i;
+            float f = g->pos - (float)i, a = (float)q[-1], b = (float)q[0], c = (float)q[1], d = (float)q[2];
+            b += 0.5f * f * (c - a + f * (2.0f * a - 5.0f * b + 4.0f * c - d + f * (3.0f * (b - c) + d - a)));
+            out += w * g->amp * (1.0f / 32768.0f) * b;
+        } else out += w * g->amp * gread(s, g->pos);
+        g->pos += g->inc; g->age++;
+        if (UNLIKELY(g >= gc)) g->amp -= 1.0f / 256.0f;                 /* over the guard's cap (fmx_synth.c): it fades out in 6 ms */
+        if (UNLIKELY(g->age >= g->len || g->amp <= 0.0f)) {             /* it ends: the last grain takes its place (and is worked on next) */
+            g->on = 0;
+            if (g != --ge) { *g = *ge; ge->on = 0; }
+            continue;
+        }
+        g++;
+    }
+    v->active = (int)(ge - v->g);
+    return out;
+}
+/* (each its own function: inside the voice's, the compiler made the two loops one again, and short of registers) */
+static FMX_HOT2 __attribute__((noinline)) float grains_mix0(gvoice_t *v, const gsample_t *s, const gran_p *p) { return grains_mix(v, s, p, 0); }
+static FMX_HOT2 __attribute__((noinline)) float grains_mix1(gvoice_t *v, const gsample_t *s, const gran_p *p) { return grains_mix(v, s, p, 1); }
 static FMX_HOT float gvoice_grains(gvoice_t *v, const gsample_t *s, const gran_p *p, int spawn)
 {
     int k, na = 0;
@@ -1820,39 +1894,8 @@ static FMX_HOT float gvoice_grains(gvoice_t *v, const gsample_t *s, const gran_p
         v->timer += period * (1.0f + p->jitter * 0.9f * grnd(v));
         if (v->timer < 1.0f) v->timer = 1.0f;
     }
-    {
-        const float shp = p->shape, fade = 0.5f - 0.45f * shp, ifade = 1.0f / fade;   /* (SHAPE's fades: worked out once a sample, not once a grain) */
-        const short *pcm = s->pcm;
-        for (k = 0; k < v->active;) {
-            grain_t *g = &v->g[k];
-            float ph, w;
-            w = 0.5f - 0.5f * g->wc;                                /* Hann */
-            { float c = g->wc * g->rc - g->ws * g->rs; g->ws = g->wc * g->rs + g->ws * g->rc; g->wc = c; }
-            if (FGT0(shp)) {                                       /* toward a trapezoid with short fades */
-                float tz, sx, z;
-                ph = (float)g->age * g->il;
-                tz = ph < fade ? ph * ifade : (ph > 1.0f - fade ? (1.0f - ph) * ifade : 1.0f);
-                /* 0.5 - 0.5 cos(pi tz) = 0.5 + 0.5 sin(pi (tz - 1/2)), the sine by its series to the 9th power (within 4e-6):
-                 * a cosine a grain and a sample was most of a dense cloud's time */
-                sx = PI_F * (tz - 0.5f); z = sx * sx;
-                tz = 0.5f + 0.5f * sx * (1.0f + z * (-1.0f / 6.0f + z * (1.0f / 120.0f + z * (-1.0f / 5040.0f + z * (1.0f / 362880.0f)))));
-                w = (1.0f - shp) * w + shp * tz;
-            }
-            if (LIKELY(g->in && pcm)) {                             /* inside the sample: the same cubic read, without the loop's checks */
-                int i = (int)g->pos;
-                const short *q = pcm + i;
-                float f = g->pos - (float)i, a = (float)q[-1], b = (float)q[0], c = (float)q[1], d = (float)q[2];
-                b += 0.5f * f * (c - a + f * (2.0f * a - 5.0f * b + 4.0f * c - d + f * (3.0f * (b - c) + d - a)));
-                out += w * g->amp * (1.0f / 32768.0f) * b;
-            } else out += w * g->amp * gread(s, g->pos);
-            g->pos += g->inc; g->age++; na++;
-            if (UNLIKELY(k >= g_grmax)) g->amp -= 1.0f / 256.0f;            /* over the guard's cap (fmx_synth.c): it fades out in 6 ms */
-            if (UNLIKELY(g->age >= g->len || g->amp <= 0.0f)) {                       /* it ends: the last grain takes its place (and is worked on next) */
-                g->on = 0;
-                if (k != --v->active) { *g = v->g[v->active]; v->g[v->active].on = 0; }
-            } else k++;
-        }
-    }
+    na = v->active;                                   /* (each grain is worked on once a sample: those that sound now) */
+    out = FGT0(p->shape) ? grains_mix1(v, s, p) : grains_mix0(v, s, p);   /* (two loops: SHAPE's test not made a grain) */
     if (na > v->maxactive) v->maxactive = na;
     if (p->overlap != v->ovl) { v->ovl = p->overlap; v->ovs = 1.0f / sqrtf(p->overlap); }   /* (a square root and a division a sample, before) */
     return out * (p->gain * v->ovs);
@@ -1874,7 +1917,7 @@ static float gvoice_proc(gvoice_t *v, const gsample_t *s, const gran_p *p)
 #endif
 static gsample_t gsample_pad(void)
 {
-    gsample_t s; int n = (int)(PAD_SEC * GSR), i, h;
+    gsample_t s = {0}; int n = (int)(PAD_SEC * GSR), i, h;
     s.n = n; s.root = 57.0f; s.d = calloc((size_t)n, sizeof(float));
     for (h = 1; h < 36; h++) {
         float f = 220.0f * (float)h, ph0 = (float)h * 1.7f, ph = 0.0f;
@@ -2298,6 +2341,7 @@ static float *render(patch_t *P, const ev_t *ev, int nev, float total, autom_fn 
         if (i == 0) chaos_reset(&g_ch, P);
         chaos_step(&g_ch, P);
         if ((i & 31) == 0 && au) au(P, t);
+        if ((i & 31) == 0) { q_stale = 3; mx_stale = 1; }   /* a block's start, as on the instrument (fmx_synth.c): the routed copy anew */
         for (j = 0; j < nev; j++) {
             if (state[j] == 0 && t >= ev[j].t) {
                 float na = ev[j].acc ? P->accamt : 0.0f;
@@ -2924,7 +2968,7 @@ static void run_mxtests(const char *dir)
     }
     /* 6. the granular engine in the voice: pitch, release, and LFO1 -> GPOS */
     {
-        gsample_t t; int N = 32000;
+        gsample_t t = {0}; int N = 32000;
         static const gran_p clean = {0.0f, 400.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.2f, 0.8f, 1.0f};
         ev_t e = {0.0f, 1.0f, mtof(64), 0, 0, 0};
         double h = 0, r1 = 0, r2 = 0;
@@ -4200,7 +4244,7 @@ static void run_glidetests(const char *dir)
         free(x);
     }
     {   /* the granular engine glides too: a 220 Hz sine as the sample, root A3 */
-        gsample_t t; int N = 32000, i;
+        gsample_t t = {0}; int N = 32000, i;
         static const gran_p clean = {0.0f, 400.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.2f, 0.8f, 1.0f};
         t.n = N; t.root = 57.0f; t.d = malloc((size_t)N * sizeof(float));
         for (i = 0; i < N; i++) t.d[i] = sinf(TWO_PI * 220.0f * (float)i / GSR);
@@ -4893,7 +4937,7 @@ static void run_gran(const char *dir)
         free(y);
     }
     /* pitch test: a sine sample with root 57 (220 Hz), played from key 64 (329.6 Hz), and from key 45 (110 Hz) */
-    { gsample_t t; gran_p q = pr[5]; int n = 32000, j; float freqs[2] = {64.0f, 45.0f};
+    { gsample_t t = {0}; gran_p q = pr[5]; int n = 32000, j; float freqs[2] = {64.0f, 45.0f};
       t.n = n; t.root = 57.0f; t.d = malloc((size_t)n * sizeof(float));
       for (j = 0; j < n; j++) t.d[j] = sinf(TWO_PI * 220.0f * (float)j / GSR);
       q.jitter = 0.0f; q.spray = 0.0f; q.pitchr = 0.0f; q.scan = 0.0f; q.shape = 0.0f; q.size = 400.0f; q.overlap = 1.0f;   /* one grain at a time, so that no grain-rate sidebands blur the measure */
@@ -5902,7 +5946,7 @@ static void au_gf_dnotch(gran_p *p, float t) { p->gf2.cut = 300.0f * exp2f(4.0f 
 static void run_gftests(const char *dir)
 {
     static const gran_p clean = {0.0f, 400.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.2f, 0.8f, 1.0f};
-    gsample_t t;
+    gsample_t t = {0};
     gran_p p;
     int j, k, n = 32000;
     static const float keys[6] = {45, 57, 69, 81, 93, 105};      /* 110 220 440 880 1760 3520 Hz from a 220 Hz sine at root 57 */
@@ -5984,7 +6028,7 @@ static void run_gfdemos(const char *dir)
 static void run_gdtests(const char *dir)
 {
     static const gran_p clean = {0.0f, 400.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.2f, 0.8f, 1.0f};
-    gsample_t t, pad;
+    gsample_t t = {0}, pad;
     gran_p p;
     int j, k, n = 32000, i;
     static const char *pn[3] = {"PRE", "POST", "MID"};

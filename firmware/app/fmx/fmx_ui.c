@@ -1868,6 +1868,7 @@ static void bench_setup(int k)
         preset_load(0); P.uni = 5; P.detune = 25.0f; P.osc_os = k == 23 ? 8 : k == 24 ? 4 : 2; P.xm12 = 0.6f; P.xm21 = 0.6f; P.fm = 2.0f; P.lvl2 = 1.0f; P.noise = 0.5f;
         P.ftype = F_SVF; P.fmode = FM_SCREAM; P.f2.type = F_SVF; P.f2.mode = FM_DNOTCH; P.route = RT_SERIAL;
         P.dist = D_CHEB; P.drive = 20.0f; P.oversample = 1; P.distpos = DP_MID; break;
+    case 26: preset_load(8); break;                                                     /* PWM CHORD */
     }
     P.r = P.r > 0.3f ? P.r : 0.3f;
 }
