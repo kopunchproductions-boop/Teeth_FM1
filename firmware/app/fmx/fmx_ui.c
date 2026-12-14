@@ -1797,6 +1797,9 @@ void ravel_start(void)
     gui_rust_set(0);
     ui_msg[0] = 0; ui_saving = 0; prefs_due = 0;
     prefs_load();
+#ifdef FMX_BENCH
+    bn_calibrate();
+#endif
     user_scan();
     learn_on = 0; cc_touched = 0;
     map_load();
@@ -1874,7 +1877,7 @@ void ui_frame(void)
                  * 2. OS oscillators, FI filters (and noise), DI distortion: % of a core, all the voices together
                  * 3. M the modulations (ENV2, LFOs, matrix, AGE), R the routed patch, A ENV1 and the output, G the grains
                  * 4. F1 F2 the two effects, EC the EQ and the clipper */
-                unsigned sc = (unsigned)(plat_ms() / 2000u) % 4u, pc[BM_N], k;
+                unsigned sc = (unsigned)(plat_ms() / 2000u) % 7u, pc[BM_N], k;
                 uint64_t dn = (uint64_t)bn_frames_s * per;
                 int rl = g_dos_off || g_osc_cap < 8 || g_uni_cap < NU || g_clip_cap < 4 || g_disp_cap < DPN || g_grmax < GRN;
                 for (k = 0; k < BM_N; k++) pc[k] = (unsigned)((uint64_t)bn_ms[k] * 1700u / dn);
@@ -1882,7 +1885,12 @@ void ui_frame(void)
                                       (unsigned)(g_lavg * 100.0f + 0.5f), g_fx_off ? "X" : rl ? "R" : "", g_eco ? "E" : "");
                 else if (sc == 1) snprintf(ui_hdr_info, sizeof ui_hdr_info, "OS%u FI%u DI%u", pc[BM_OSC], pc[BM_FIL], pc[BM_DIS]);
                 else if (sc == 2) snprintf(ui_hdr_info, sizeof ui_hdr_info, "M%u R%u A%u G%u", pc[BM_MOD], pc[BM_RT], pc[BM_AMP], pc[BM_GR]);
-                else snprintf(ui_hdr_info, sizeof ui_hdr_info, "F1 %u F2 %u EC%u", pc[BM_FX1], pc[BM_FX2], pc[BM_EQC]);
+                else if (sc == 3) snprintf(ui_hdr_info, sizeof ui_hdr_info, "F1 %u F2 %u EC%u", pc[BM_FX1], pc[BM_FX2], pc[BM_EQC]);
+                /* 5-7. the processor's own costs, cycles (bn_calibrate): DV a division, MU a multiplication, EX expf; CF CP CX a
+                 *      multiplication in code in the fast RAM, the pool, the flash; LB LR a load from plain RAM, the main RAM */
+                else if (sc == 4) snprintf(ui_hdr_info, sizeof ui_hdr_info, "DV%u MU%u EX%u", (unsigned)bn_cal[0], (unsigned)bn_cal[1], (unsigned)bn_cal[2]);
+                else if (sc == 5) snprintf(ui_hdr_info, sizeof ui_hdr_info, "CF%u CP%u CX%u", (unsigned)bn_cal[3], (unsigned)bn_cal[4], (unsigned)bn_cal[5]);
+                else snprintf(ui_hdr_info, sizeof ui_hdr_info, "LB%u LR%u", (unsigned)bn_cal[6], (unsigned)bn_cal[7]);
             }
             gui_dirty(0, 0, GUI_W, HDR_DIRTY);
         }
