@@ -78,6 +78,10 @@ static inline __attribute__((always_inline)) float bitsf(uint32_t u) { union { f
 #define FNZ(x) ((fbits(x) << 1) != 0u)
 #define FZ(x) ((fbits(x) << 1) == 0u)
 #define FGE1(x) ((int32_t)fbits(x) >= 0x3F800000)
+/* test17: the likely way through falls straight on (test16's bench: a taken branch 8 cycles, a call and its return 15.5,
+ * a load 4, a division 4: what costs is jumps and calls). The same code, only laid out so */
+#define LIKELY(c) __builtin_expect(!!(c), 1)
+#define UNLIKELY(c) __builtin_expect(!!(c), 0)
 #undef fminf
 #undef fmaxf
 #define fminf fmn_i
@@ -192,7 +196,7 @@ static float g_lfomv = 1.0f;                         /* the matrix's, for the LF
 typedef struct { float *d; int n; float root; const short *pcm; float sr; } gsample_t;
 /* root: MIDI note of the sample's pitch. The samples are floats (d) or, on the instrument, 16-bit in the flash (pcm);
  * sr: their rate (0: GSR) */
-static inline FMX_HOT2 float gsr(const gsample_t *s) { return FGT0(s->sr) ? s->sr : GSR; }
+static inline __attribute__((always_inline)) float gsr(const gsample_t *s) { return FGT0(s->sr) ? s->sr : GSR; }
 typedef struct { float pos, size, overlap, spray, jitter, scan, pitchr, rev, shape, att, rel, gain;
                  filt_p gf1, gf2; int groute; float gbal;          /* the granular engine's own filters: see gran_filter */
                  int gdist; float gdrive, gmix, gdchar; int goversample, gdistpos;   /* and its distortion */
@@ -377,6 +381,16 @@ static FMX_HOT void emit_crossings(bl_t *b, int wf, float pw, float q0, float q1
         }
     }
 }
+
+/* does the phase cross a step of the wave between q0 and q1? (the test emit_crossings starts with, inline: most samples
+ * cross none, and the call was then for nothing) */
+static inline __attribute__((always_inline)) int has_cross(int wf, float pw, float q0, float q1)
+{
+    if (wf == W_SAW) return (int)ffl(q0) != (int)ffl(q1);
+    if (wf == W_PULSE) return (int)ffl(q0) != (int)ffl(q1) || (int)ffl(q0 - pw) != (int)ffl(q1 - pw);
+    return 0;
+}
+#define EMIT_CROSSINGS(b, wf, pw, q0, q1, t0, t1) do { if (UNLIKELY(has_cross(wf, pw, q0, q1))) emit_crossings(b, wf, pw, q0, q1, t0, t1); } while (0)
 
 /* ---------------------------------------------------------- distortion --- */
 static FMX_HOT2 float fold(float u)                      /* triangle fold: 0 at 0, +-1 at +-1, folds back beyond */
@@ -1358,16 +1372,16 @@ static FMX_HOT float osc_step(voice_t *v, const patch_t *P, float fs)
         float tA = 1.0f - tm, pevt = v->p2 + tA * d2, J;
         p2n = tm * d2; q2 = p2n;
         if (use2) {
-            emit_crossings(&v->b2, P->wf2, P->pw2, v->q2p, pevt, 0.0f, tA);
+            EMIT_CROSSINGS(&v->b2, P->wf2, P->pw2, v->q2p, pevt, 0.0f, tA);
             J = wv(P->wf2, 0.0f, P->pw2) - wv(P->wf2, pevt - ffl(pevt), P->pw2);
             bl_step(&v->b2, J, tm);
-            emit_crossings(&v->b2, P->wf2, P->pw2, 0.0f, q2, tA, 1.0f);
+            EMIT_CROSSINGS(&v->b2, P->wf2, P->pw2, 0.0f, q2, tA, 1.0f);
         }
         v->p2 = p2n; v->q2p = q2;
     } else {
         float fl;
         q2 = p2n + c2;
-        if (use2) emit_crossings(&v->b2, P->wf2, P->pw2, v->q2p, q2, 0.0f, 1.0f);
+        if (use2) EMIT_CROSSINGS(&v->b2, P->wf2, P->pw2, v->q2p, q2, 0.0f, 1.0f);
         fl = ffl(p2n);
         v->p2 = p2n - fl; v->q2p = q2 - fl;
     }
@@ -1395,18 +1409,18 @@ static FMX_HOT float osc_step(voice_t *v, const patch_t *P, float fs)
         float pold = v->p1[k];
         bl_t *b = &v->b1[k];
         q1 = pnew + beta * fmv + c1;
-        emit_crossings(b, P->wf1, P->pw1, q0, q1, 0.0f, 1.0f);
+        EMIT_CROSSINGS(b, P->wf1, P->pw1, q0, q1, 0.0f, 1.0f);
         fl = ffl(pnew);
         v->p1[k] = pnew - fl; v->q1p[k] = q1 - fl;
         ok = bl_out(b, wv(P->wf1, q1 - ffl(q1), P->pw1));
-        if (FGT0(kc)) {                              /* the output is one sample late: its phase is the one before this step */
+        if (UNLIKELY(FGT0(kc))) {                    /* the output is one sample late: its phase is the one before this step */
             float sn = sinf(TWO_PI * pold), cs = cosf(TWO_PI * pold), *kq = v->keep[k];
             kq[0] += kc * (2.0f * ok * sn - kq[0]); kq[1] += kc * (kq[0] - kq[1]);
             kq[2] += kc * (2.0f * ok * cs - kq[2]); kq[3] += kc * (kq[2] - kq[3]);
             ok += P->fmkeep * ((ka - kq[1]) * sn + (kb - kq[3]) * cs);
         }
         sum += ok;
-        if (FGT0(P->xm12)) xs += P->xsrc ? ok : sinf(TWO_PI * q1);
+        if (UNLIKELY(FGT0(P->xm12))) xs += P->xsrc ? ok : sinf(TWO_PI * q1);
     }
     v->x1 = n == 1 ? xs : xs / (float)n;              /* (x / 1 is x: no division for one voice) */
     v->x2 = FGT0(P->xm21) ? (P->xsrc ? o2 : s2) : 0.0f;
@@ -1824,7 +1838,7 @@ static FMX_HOT float gvoice_grains(gvoice_t *v, const gsample_t *s, const gran_p
                 tz = 0.5f + 0.5f * sx * (1.0f + z * (-1.0f / 6.0f + z * (1.0f / 120.0f + z * (-1.0f / 5040.0f + z * (1.0f / 362880.0f)))));
                 w = (1.0f - shp) * w + shp * tz;
             }
-            if (g->in && pcm) {                                     /* inside the sample: the same cubic read, without the loop's checks */
+            if (LIKELY(g->in && pcm)) {                             /* inside the sample: the same cubic read, without the loop's checks */
                 int i = (int)g->pos;
                 const short *q = pcm + i;
                 float f = g->pos - (float)i, a = (float)q[-1], b = (float)q[0], c = (float)q[1], d = (float)q[2];
@@ -1832,8 +1846,8 @@ static FMX_HOT float gvoice_grains(gvoice_t *v, const gsample_t *s, const gran_p
                 out += w * g->amp * (1.0f / 32768.0f) * b;
             } else out += w * g->amp * gread(s, g->pos);
             g->pos += g->inc; g->age++; na++;
-            if (k >= g_grmax) g->amp -= 1.0f / 256.0f;            /* over the guard's cap (fmx_synth.c): it fades out in 6 ms */
-            if (g->age >= g->len || g->amp <= 0.0f) {                                 /* it ends: the last grain takes its place (and is worked on next) */
+            if (UNLIKELY(k >= g_grmax)) g->amp -= 1.0f / 256.0f;            /* over the guard's cap (fmx_synth.c): it fades out in 6 ms */
+            if (UNLIKELY(g->age >= g->len || g->amp <= 0.0f)) {                       /* it ends: the last grain takes its place (and is worked on next) */
                 g->on = 0;
                 if (k != --v->active) { *g = v->g[v->active]; v->g[v->active].on = 0; }
             } else k++;
