@@ -1867,11 +1867,12 @@ void ui_frame(void)
             /* the main core's whole block (its voices, the wait, the tape) and the second core's (its voices, the effects) */
             snprintf(ui_hdr_page, sizeof ui_hdr_page, "K0 %u K1 %u", (unsigned)((uint64_t)bn_voice_s * 100u / ((uint64_t)bn_frames_s * per)),
                      (unsigned)((uint64_t)bn_chain_s * 100u / ((uint64_t)bn_frames_s * per)));
-#ifdef FMX_ARENA
-            snprintf(ui_hdr_info, sizeof ui_hdr_info, "N%d/%d A%u", synth_voices_on(), g_vlim, (unsigned)(fmx_arena_used() >> 10));
-#else
-            snprintf(ui_hdr_info, sizeof ui_hdr_info, "N%d", synth_voices_on());
-#endif
+            {   /* the cores running, the notes sounding / allowed, the guard's average load (%), and its state: X the effects
+                 * bypassed, R something made cheaper (unison, oversampling, clipper, disperser, grains), nothing: all as set */
+                int rl = g_dos_off || g_osc_cap < 8 || g_uni_cap < NU || g_clip_cap < 4 || g_disp_cap < DPN || g_grmax < GRN;
+                snprintf(ui_hdr_info, sizeof ui_hdr_info, "%dC N%d/%d L%u%s", g_cores2 ? 2 : 1, synth_voices_on(), g_vlim,
+                         (unsigned)(g_lavg * 100.0f + 0.5f), g_fx_off ? "X" : rl ? "R" : "");
+            }
             gui_dirty(0, 0, GUI_W, HDR_DIRTY);
         }
     }

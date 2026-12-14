@@ -31,6 +31,7 @@ static int g_vlim = NV;                     /* the voices allowed now */
 static int g_settle;                        /* samples before the guard takes another step */
 static int g_backoff;                       /* the guard's overloads since the sound was loaded (8 at most): the room it waits for grows */
 static float g_load, g_lavg;                /* the last render's share of its time, and its recent average */
+static uint32_t g_since_on = 0xffffffu;     /* samples since the last note started (its set-up and attack cost more for a while) */
 static uint32_t g_calm;                     /* samples rendered under 60 % since the last cut */
 static unsigned v_age;
 static float v_lastf;
@@ -113,6 +114,7 @@ static FMX_HOT2 void synth_note_on_r(int note, float vel, int accent, int slide)
 #ifdef FMX_BENCH
     bn_notes++;
 #endif
+    g_since_on = 0;
     float f = mtof((float)note), na = accent ? P.accamt : 0.0f;
     int k;
     if (P.mono) {
@@ -426,6 +428,7 @@ static FMX_HOT void synth_render(int32_t *out, int frames)
     g_load = (float)dt / ((float)frames * ((float)FMX_FAR(plat_cycles_hz)() / 44100.0f));
     g_lavg += 0.15f * (g_load - g_lavg);            /* (over about seven renders, 40 ms: one busy render, a note starting, is not a trend) */
     for (k = 0; k < NV; k++) on += VS[k].stage != 0;
+    if (g_since_on < 0xffffffu) g_since_on += (uint32_t)frames;
 #ifdef FMX_NOGUARD
     return;                                         /* (a bench build that measures the whole load: nothing is cut) */
 #endif
@@ -441,7 +444,9 @@ static FMX_HOT void synth_render(int32_t *out, int frames)
         if (g_settle <= 0 || g_load > 1.8f) {
             g_lavg = 0.75f; g_settle = 1764;
             if (g_backoff < 3) g_backoff++;          /* (each time, the room has to last a little longer before anything comes back) */
-            if (!FMX_FAR(guard_relieve)(on)) {
+            /* Only cheaper in the 100 ms after a note starts: its set-up is a passing cost, and test 6 cut a voice or
+             * bypassed the effects on it (a reverb that came in a second after each note). A load that lasts past it is real. */
+            if (!FMX_FAR(guard_relieve)(on) && g_since_on > 4410u) {
                 if (on > 1) { g_vlim = on - 1; guard_cut(); }
                 else g_fx_off = 1;
             }
