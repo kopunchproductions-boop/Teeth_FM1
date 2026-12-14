@@ -1225,7 +1225,7 @@ static void page_show(void)
  * changes the sound and the keys play. Big print, a second's figures at a time: % of a core (all the voices together) and
  * cycles (a voice's, a sample; the effects': a sample) */
 static int bn_view, bn_scr;
-#define BN_SCR 4
+#define BN_SCR 5
 static gui_widget_t bnw;
 static void bn_row(int r, const char *name, const char *a, const char *b)
 {
@@ -1270,6 +1270,10 @@ static void bn_draw(gui_widget_t *w)
         uint32_t m = bn_ms[BM_MO] + bn_ms[BM_E2] + bn_ms[BM_LF] + bn_ms[BM_MX];
         bn_mod(0, "M OPEN", BM_MO); bn_mod(1, "M ENV2", BM_E2); bn_mod(2, "M LFO", BM_LF); bn_mod(3, "M MATRIX", BM_MX);
         bn_pc(a, m); snprintf(b, sizeof b, "%u", bn_ns[BM_MO] ? (unsigned)(m / bn_ns[BM_MO]) : 0u); bn_row(4, "M ALL", a, b);
+    } else if (bn_scr == 4) {                         /* the processor (bn_calibrate): cycles a step */
+        static const char *const nm[5] = {"ADD", "MUL", "COMPARE", "INT+FLOAT", "FLOAT+INT"};
+        int k;
+        for (k = 0; k < 5; k++) { snprintf(b, sizeof b, "%u", (unsigned)bn_cal[k]); bn_row(k, nm[k], 0, b); }
     } else {
         bn_mod(0, "FX 1", BM_FX1); bn_mod(1, "FX 2", BM_FX2); bn_mod(2, "EQ+CLIP", BM_EQC);
     }
@@ -1879,6 +1883,9 @@ void ravel_start(void)
     gui_rust_set(0);
     ui_msg[0] = 0; ui_saving = 0; prefs_due = 0;
     prefs_load();
+#ifdef FMX_BENCH
+    bn_calibrate();
+#endif
     user_scan();
     learn_on = 0; cc_touched = 0;
     map_load();

@@ -443,7 +443,11 @@ static int g_fx_off;                               /* the last resort: the two e
  * the sound as it always was. */
 static int g_eco, g_eco_req;                       /* (the UI sets g_eco_req; each render block takes it, both cores alike) */
 #define ECR 4
-#define LFOM ((float)(g_eco ? ECR : 1))                /* the samples an LFO step stands for (only the voices step them) */
+#define LFOM ((float)(g_eco ? ECR : 1))
+/* an LFO under LSLOW Hz (40) a route reads: its shape worked out every LSTEP (8) samples and a straight line between (an LFO
+ * step costs some 500 cycles on the FM-1); the line strays from the shape by less than 1/1000 of its depth below 40 Hz */
+#define LSTEP 8.0f
+#define LSLOW 40.0f                /* the samples an LFO step stands for (only the voices step them) */
 static inline __attribute__((always_inline)) void hb_push(hb_t *h, float in) { h->p = (h->p + 31) & 31; h->x[h->p] = h->x[h->p + 32] = in; }
 typedef struct {
     hb_t u, d;
@@ -1047,7 +1051,7 @@ static FMX_HOT2 void lfo_start(lfo_t *s, const lfo_p *l, unsigned seed)
     s->held = lfo_rnd(s); s->prev = lfo_rnd(s); s->next = lfo_rnd(s); s->from = s->held; s->cur = s->held;
 }
 
-static FMX_HOT float lfo_step_m(lfo_t *s, const lfo_p *l, float m)
+static FMX_HOT_B float lfo_step_m(lfo_t *s, const lfo_p *l, float m, float st)   /* st: the samples this step stands for */
 {
     float v, f = lfo_hz_m(l, m), fl;
     if (l->wave == LW_SH) {                           /* SLOPE: from the last value to the new one over SLOPE of the cycle, eased in and out */
@@ -1063,9 +1067,9 @@ static FMX_HOT float lfo_step_m(lfo_t *s, const lfo_p *l, float m)
         float ft = lfo_len(l->fadesync, l->fadediv, l->fademod, l->fade), g = 1.0f - s->age / ft;
         v *= g > 0.0f ? g : 0.0f;
     }
-    s->age += LFOM * (1.0f / FS);
+    s->age += st * (1.0f / FS);
     if (!s->done) {
-        s->ph += LFOM * (f / FS);
+        s->ph += st * (f / FS);
         if (s->ph >= 1.0f) {
             if (l->envmode) { s->ph = 1.0f - 1e-7f; s->done = 1; }    /* one cycle, then hold at its end */
             else {
@@ -1078,23 +1082,24 @@ static FMX_HOT float lfo_step_m(lfo_t *s, const lfo_p *l, float m)
         static float k07;                             /* the 0.7 ms slew's coefficient, worked out once */
         float tau = 0.05f / f < 0.0007f ? 0.05f / f : 0.0007f, kk;
         if (!(k07 > 0.0f)) k07 = 1.0f - expf(-1.0f / (0.0007f * FS));
-        kk = g_eco ? 1.0f - expf(-LFOM / (tau * FS)) : tau == 0.0007f ? k07 : 1.0f - expf(-1.0f / (tau * FS));
+        kk = tau == 0.0007f ? k07 : 1.0f - expf(-1.0f / (tau * FS));
+        if (st != 1.0f) kk = st * kk / (1.0f - kk + st * kk);   /* a step for st samples: the same lag as st steps of one ((1 - k) / k samples) */
         if (s->first) { s->sm = v; s->first = 0; }
         s->sm += kk * (v - s->sm);
     }
     s->out = s->sm;
     return s->sm;
 }
-static float lfo_step(lfo_t *s, const lfo_p *l) { return lfo_step_m(s, l, g_lfomul * g_lfomv); }
+static float lfo_step(lfo_t *s, const lfo_p *l) { return lfo_step_m(s, l, g_lfomul * g_lfomv, 1.0f); }
 /* an LFO that no route of the matrix reads: only its clock runs (the phase, the fade's age, the random values drawn at each
  * cycle), so it is where it should be the moment a route takes it; its shape and its slew are not worked out (the slew starts
  * again from the shape's value then) */
-static inline FMX_HOT2 void lfo_tick(lfo_t *s, const lfo_p *l, float m)
+static inline FMX_HOT2 void lfo_tick(lfo_t *s, const lfo_p *l, float m, float st)
 {
-    s->age += LFOM * (1.0f / FS);
+    s->age += st * (1.0f / FS);
     s->first = 1;
     if (!s->done) {
-        s->ph += LFOM * (lfo_hz_m(l, m) / FS);
+        s->ph += st * (lfo_hz_m(l, m) / FS);
         if (s->ph >= 1.0f) {
             if (l->envmode) { s->ph = 1.0f - 1e-7f; s->done = 1; }
             else { s->ph -= floorf(s->ph); s->from = s->cur = s->held; s->held = lfo_rnd(s); s->prev = s->next; s->next = lfo_rnd(s); }
@@ -1120,6 +1125,7 @@ typedef struct {
     int stage;                                  /* 0 off, 1 attack, 2 decay/sustain, 3 release: follows ENV1 */
     env_t e1, e2;
     lfo_t l[2];
+    float lo[2], ld[2], ly[2]; int lk[2], lt[2], e2k;   /* a slow LFO's step every LSTEP samples (lo, ld: the output and its ramp, ly: where the ramp goes, the shape LSTEP samples on; lk: samples to the next); lt, e2k: an unread LFO's, ENV2's tick */
     int evid; unsigned age;
     float f, ft, gt, env;                       /* f: the pitch now; ft: where it is going; gt: the glide time (seconds to 95 %) */
     float p1[NU], q1p[NU]; bl_t b1[NU];
@@ -1910,7 +1916,7 @@ static const patch_t *mx_src;
  * are cleared once a block (g_mxgen). */
 static unsigned char mx_used[NMD], mx_dl[NMD];
 static int mx_dn, mx_fx;                              /* mx_fx: some slot goes to an effect */
-static int mx_lfo;                                    /* the LFOs some slot reads (bit 0 LFO 1, bit 1 LFO 2): the others only tick */
+static int mx_lfo, mx_e2;                                    /* the LFOs some slot reads (bit 0 LFO 1, bit 1 LFO 2): the others only tick */
 static int mx_grp;                                    /* the groups of destinations some slot goes to (1 oscillators, 2 filters, 4 drive): the others' sums are not applied */
 static unsigned g_mxgen;
 static float g_mdc[2][NMD];
@@ -1919,7 +1925,7 @@ static inline FMX_HOT2 float e2z(float x) { return x != 0.0f ? exp2f(x) : 1.0f; 
 static FMX_HOT2 void mx_prepare(const patch_t *P0)
 {
     int k, j;
-    mxn = 0; mx_on = 0; mx_src = P0; mx_stale = 0; mx_dn = 0; mx_fx = 0; mx_lfo = 0; mx_grp = 0; g_mxgen++;
+    mxn = 0; mx_on = 0; mx_src = P0; mx_stale = 0; mx_dn = 0; mx_fx = 0; mx_lfo = 0; mx_e2 = 0; mx_grp = 0; g_mxgen++;
     wzero(mx_used, sizeof mx_used); wzero(g_mdc, sizeof g_mdc);
     chaos_eff(P0, &g_ce);
     for (k = 0; k < NMS; k++)
@@ -1934,7 +1940,7 @@ static FMX_HOT2 void mx_prepare(const patch_t *P0)
             e->a = m->amt; e->as = e->amp ? 0.0f : m->amt * MSPAN[m->dest];
             if (!e->amp && !mx_used[e->d]) { mx_used[e->d] = 1; mx_dl[mx_dn++] = e->d; }
             if (e->d >= MD_F1A) mx_fx = 1;
-            if (k == MS_LFO1) mx_lfo |= 1; else if (k == MS_LFO2) mx_lfo |= 2;
+            if (k == MS_LFO1) mx_lfo |= 1; else if (k == MS_LFO2) mx_lfo |= 2; else if (k == MS_ENV2) mx_e2 = 1;
             switch (e->amp ? MD_NONE : e->d) {
             case MD_PW1: case MD_PW2: case MD_WAVE: case MD_LVL1: case MD_LVL2: case MD_NOISE: case MD_AM: case MD_RM:
             case MD_XM12: case MD_XM21: case MD_DETUNE: mx_grp |= 1; break;
@@ -2012,13 +2018,26 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
     } else {
         float chs = CE.sus * 0.70710678f * (X->cx + X->cz) + smod;   /* AGE and the matrix on both sustains */
         float es = g_eco ? 1.0f / ECR : 1.0f;         /* (ECO: a step is ECR samples' worth) */
-        e2 = env_step(&v->e2, P0->a2 * t2 * es, P0->d2 * t2 * es, P0->s2 + chs, P0->r2 * t2 * es, P0->ca2, P0->cd2, P0->cr2, P0->loop2, 0);
+        if (mx_e2) e2 = env_step(&v->e2, P0->a2 * t2 * es, P0->d2 * t2 * es, P0->s2 + chs, P0->r2 * t2 * es, P0->ca2, P0->cd2, P0->cr2, P0->loop2, 0);
+        else if (--v->e2k < 0) {                      /* no route reads ENV2: a step for 16 (only so it is about where it should be when one does) */
+            es *= 1.0f / 16.0f; v->e2k = 15;
+            e2 = env_step(&v->e2, P0->a2 * t2 * es, P0->d2 * t2 * es, P0->s2 + chs, P0->r2 * t2 * es, P0->ca2, P0->cd2, P0->cr2, P0->loop2, 0);
+        } else e2 = 0.0f;
         BM(core, BM_E2);
         for (k = 0; k < 2; k++) {
             const lfo_p *l = &P0->lfo[k];
             float m = X->lm * (mxon ? e2z(8.0f * ml[k ? MD_LFO2RATE : MD_LFO1RATE]) : 1.0f);
-            if (mx_lfo >> k & 1) lv[k] = lfo_step_m(&v->l[k], l, m);
-            else { lfo_tick(&v->l[k], l, m); lv[k] = 0.0f; }   /* (nothing reads it) */
+            if (!(mx_lfo >> k & 1)) {                 /* nothing reads it: its clock, a step for 16 */
+                v->lk[k] = 0; lv[k] = 0.0f;
+                if (--v->lt[k] < 0) { v->lt[k] = 15; lfo_tick(&v->l[k], l, m, 16.0f * LFOM); }
+            } else if (v->lk[k] > 0) { v->lk[k]--; lv[k] = v->lo[k] += v->ld[k]; }   /* a slow one between its steps: the ramp */
+            else if (lfo_hz_m(l, m) * LFOM < LSLOW) {   /* slow: its shape every LSTEP samples, a straight line between */
+                if (v->l[k].first) v->ly[k] = lfo_step_m(&v->l[k], l, m, LSTEP * LFOM);   /* (from its start, or after an unread stretch: the shape now) */
+                v->lo[k] = v->ly[k];                  /* the shape now (worked out a step ago, LSTEP samples ahead: no lag) */
+                v->ly[k] = lfo_step_m(&v->l[k], l, m, LSTEP * LFOM);
+                v->ld[k] = (v->ly[k] - v->lo[k]) * (1.0f / LSTEP);
+                v->lk[k] = (int)LSTEP - 1; lv[k] = v->lo[k];
+            } else { lv[k] = v->lo[k] = v->ly[k] = lfo_step_m(&v->l[k], l, m, LFOM); v->lk[k] = 0; }
         }
         BM(core, BM_LF);
         pit += CE.pitch * 0.01f * X->cx;               /* AGE: cents */

@@ -284,6 +284,27 @@ static volatile int fx_bad;                 /* the chain made a NaN: the sound i
 static uint32_t bn_c1;                      /* the second core's work this block */
 #endif
 #ifdef FMX_BENCH
+/* THE PROCESSOR'S OWN COSTS, again (bench: once at the start, the least of 8 tries, cycles a step of a chain of 64, each step
+ * waiting on the last; shown on the bench page's fifth screen): an addition, a multiplication, a float compare that picks
+ * one of two values (what fminf, a clamp, an if on a float are), an int to float, a float to int */
+static uint32_t bn_cal[5];
+static volatile float bn_vf[2] = {1.0001f, 0.9999f};
+static void bn_calibrate(void)
+{
+    uint32_t t, b[5], k;
+    int r, i, n = 0;
+    float x, y = bn_vf[1], z = bn_vf[0];
+    for (k = 0; k < 5; k++) b[k] = 0xffffffffu;
+    for (r = 0; r < 8; r++) {
+        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) x = x + y; t = plat_cycles() - t; if (t < b[0]) b[0] = t; bn_vf[0] = x > 2000.0f ? 1.0001f : bn_vf[0];
+        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) x = x * y; t = plat_cycles() - t; if (t < b[1]) b[1] = t; bn_vf[0] = x > 2.0f ? 1.0001f : bn_vf[0];
+        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) x = x > z ? y : z + x * 1e-9f; t = plat_cycles() - t; if (t < b[2]) b[2] = t; bn_vf[0] = x > 2.0f ? 1.0001f : bn_vf[0];
+        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) { n = (int)x + n; x = (float)n * 1e-6f + y; } t = plat_cycles() - t; if (t < b[3]) b[3] = t;
+        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) { n += (int)(x * 3.0f); x = y + (float)(n & 1); } t = plat_cycles() - t; if (t < b[4]) b[4] = t;
+        bn_vf[1] = (float)(n & 1) * 1e-9f + 0.9999f;
+    }
+    for (k = 0; k < 5; k++) bn_cal[k] = (b[k] + 32u) / 64u;
+}
 /* (test9c measured the processor's own costs once at the start, in cycles: a float division 12, a multiplication 1, expf 84;
  * code in the fast RAM, the pool and the flash alike; a load each address from the last 9, plain or main RAM. Taken out
  * since: what the voices cost more here than on a PC is the loads and expf.) */
