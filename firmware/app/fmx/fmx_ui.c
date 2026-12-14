@@ -1220,6 +1220,74 @@ static void page_show(void)
     ui_dirty_page = 0;
 }
 
+#ifdef FMX_BENCH
+/* THE BENCH PAGE (bench builds): SEQ shows it and leaves it, ALGO or SELECT go through its four screens, PRESET still
+ * changes the sound and the keys play. Big print, a second's figures at a time: % of a core (all the voices together) and
+ * cycles (a voice's, a sample; the effects': a sample) */
+static int bn_view, bn_scr;
+#define BN_SCR 4
+static gui_widget_t bnw;
+static void bn_row(int r, const char *name, const char *a, const char *b)
+{
+    int y = 46 + r * 26;
+    gfx_text(14, y, gui_font_big, name, GUI_INK);
+    if (a) gfx_text(162 - gfx_text_w(gui_font_big, a), y, gui_font_big, a, GUI_INK);
+    if (b) gfx_text(226 - gfx_text_w(gui_font_big, b), y, gui_font_big, b, GUI_INK_DIM);
+}
+static void bn_pc(char *s, uint64_t x)                /* cycles in a second as tenths of a % of a core (x 17: one sample in 17 measured) */
+{
+    uint64_t dn = (uint64_t)bn_frames_s * (360000000u / 44100u);
+    unsigned t = dn ? (unsigned)(x * 17000u / dn) : 0u;
+    snprintf(s, 12, "%u.%u%%", t / 10u, t % 10u);
+}
+static void bn_mod(int r, const char *name, int k)
+{
+    char a[12], b[12];
+    bn_pc(a, bn_ms[k]);
+    snprintf(b, sizeof b, "%u", bn_ns[k] ? (unsigned)(bn_ms[k] / bn_ns[k]) : 0u);
+    bn_row(r, name, a, b);
+}
+static void bn_draw(gui_widget_t *w)
+{
+    char a[16], b[16];
+    (void)w;
+    gfx_text(162 - gfx_text_w(gui_font_label, "% CORE"), 30, gui_font_label, "% CORE", GUI_INK_DIM);
+    gfx_text(226 - gfx_text_w(gui_font_label, "CYCLES"), 30, gui_font_label, "CYCLES", GUI_INK_DIM);
+    if (bn_scr == 0) {
+        uint64_t dn = (uint64_t)bn_frames_s * (360000000u / 44100u);
+        int rl = g_dos_off || g_osc_cap < 8 || g_uni_cap < NU || g_clip_cap < 4 || g_disp_cap < DPN || g_grmax < GRN;
+        snprintf(a, sizeof a, "%u%%", dn ? (unsigned)((uint64_t)bn_voice_s * 100u / dn) : 0u); bn_row(0, "CORE 0", a, 0);
+        snprintf(a, sizeof a, "%u%%", dn ? (unsigned)((uint64_t)bn_chain_s * 100u / dn) : 0u); bn_row(1, "CORE 1", a, 0);
+        snprintf(a, sizeof a, "%d/%d", synth_voices_on(), g_vlim); bn_row(2, "NOTES", a, 0);
+        snprintf(a, sizeof a, "%u%%", (unsigned)(g_lavg * 100.0f + 0.5f)); bn_row(3, "GUARD", a, g_fx_off ? "FX OFF" : rl ? "LIGHTER" : "");
+        bn_row(4, "CORES", g_cores2 ? "2" : "1", 0);
+        bn_row(5, "ECO", g_eco ? "ON" : "OFF", 0);
+        snprintf(b, sizeof b, "%u", (unsigned)bn_ms[BM_OH]); bn_row(6, "A MARK", 0, b);
+    } else if (bn_scr == 1) {
+        bn_mod(0, "OSC", BM_OSC); bn_mod(1, "FILTER", BM_FIL); bn_mod(2, "DIST", BM_DIS); bn_mod(3, "GRAINS", BM_GR);
+        bn_mod(4, "ROUTED", BM_RT); bn_mod(5, "ENV1+OUT", BM_AMP); bn_mod(6, "GLIDE", BM_GL);
+    } else if (bn_scr == 2) {
+        uint32_t m = bn_ms[BM_MO] + bn_ms[BM_E2] + bn_ms[BM_LF] + bn_ms[BM_MX];
+        bn_mod(0, "M OPEN", BM_MO); bn_mod(1, "M ENV2", BM_E2); bn_mod(2, "M LFO", BM_LF); bn_mod(3, "M MATRIX", BM_MX);
+        bn_pc(a, m); snprintf(b, sizeof b, "%u", bn_ns[BM_MO] ? (unsigned)(m / bn_ns[BM_MO]) : 0u); bn_row(4, "M ALL", a, b);
+    } else {
+        bn_mod(0, "FX 1", BM_FX1); bn_mod(1, "FX 2", BM_FX2); bn_mod(2, "EQ+CLIP", BM_EQC);
+    }
+}
+static void bn_show(void)
+{
+    nwl = 0;
+    snprintf(ui_hdr_page, sizeof ui_hdr_page, "BENCH %d/%d", bn_scr + 1, BN_SCR);
+    hdr_info();
+    hdr.w.draw = hdr_draw; hdr.w.x = 0; hdr.w.y = 0; hdr.w.w = GUI_W; hdr.w.h = 26;
+    wl[nwl++] = &hdr.w;
+    bnw.draw = bn_draw; bnw.x = 0; bnw.y = 26; bnw.w = GUI_W; bnw.h = GUI_H - 26;
+    wl[nwl++] = &bnw;
+    gui_page(wl, nwl);
+    ui_dirty_page = 0;
+}
+#endif
+
 static void goto_page(int i) { if (i >= 0 && i < npages) { ui_page = i; ui_row = 0; ui_sub = 0; ui_dirty_page = 1; } }
 static void page_step(int d)
 {
@@ -1688,12 +1756,26 @@ static void ui_buttons(void)
     if (dn & (1u << B_GLO)) group_go(G_GLO);
     if (dn & (1u << B_HOME)) { ui_page = 0; while (!page_on(ui_page)) ui_page++; ui_row = 0; ui_sub = 0; ui_dirty_page = 1; }
     if (dn & (1u << B_PLAY)) { seq_on = !seq_on; seq_step = 0; seq_t = 0.0f; }
+#ifdef FMX_BENCH
+    if (dn & (1u << B_SEQ)) { bn_view = !bn_view; if (bn_view) bn_show(); else ui_dirty_page = 1; }   /* (bench: the bench page) */
+#else
     if (dn & (1u << B_SEQ)) { seq_on = 0; synth_all_off(); }   /* SEQ: everything off (a stuck note, a runaway loop) */
+#endif
 }
 
 static void ui_encoders(void)
 {
     int i, d;
+#ifdef FMX_BENCH
+    if (bn_view) {                                    /* the bench page: ALGO and SELECT its screens, PRESET the sound */
+        d = plat_enc(EN_ALGO) + plat_enc(EN_SELECT);
+        if (d) { bn_scr = (bn_scr + (d > 0 ? 1 : BN_SCR - 1)) % BN_SCR; bn_show(); }
+        d = plat_enc(EN_PRESET);
+        if (d) preset_step(d);
+        for (i = 0; i < 4; i++) (void)plat_enc(EN_K1 + i);
+        return;
+    }
+#endif
     d = plat_enc(EN_ALGO);
     if (d) { if (ui_saving) { ui_saving = 0; ui_dirty_page = 1; } else page_step(d > 0 ? 1 : -1); }
     d = plat_enc(EN_SELECT);
@@ -1857,6 +1939,9 @@ void ui_frame(void)
         sg = ui_page * 16 + row_has(ui_page) * 8 + has_row2(ui_page) * 4 + (lower() != 0) * 2 + ui_row;
         if (sg != sig) { sig = sg; ui_dirty_page = 1; }
     }
+#ifdef FMX_BENCH
+    if (bn_view && ui_dirty_page) bn_show();
+#endif
     if (ui_dirty_page) page_show();
     hdr_tick();
 #ifdef FMX_BENCH
@@ -1865,6 +1950,7 @@ void ui_frame(void)
         if (bn_frames_s && bn_voice_s + bn_frames_s != seen) {
             uint32_t per = 360000000u / 44100u;           /* against the real 360 MHz, whatever clock the emulator runs at */
             seen = bn_voice_s + bn_frames_s;
+            if (bn_view) { gui_dirty(0, 26, GUI_W, GUI_H - 26); goto bn_done; }
             /* the main core's whole block (its voices, the wait, the tape) and the second core's (its voices, the effects) */
             snprintf(ui_hdr_page, sizeof ui_hdr_page, "K0 %u K1 %u", (unsigned)((uint64_t)bn_voice_s * 100u / ((uint64_t)bn_frames_s * per)),
                      (unsigned)((uint64_t)bn_chain_s * 100u / ((uint64_t)bn_frames_s * per)));
@@ -1881,11 +1967,12 @@ void ui_frame(void)
                 if (sc == 0) snprintf(ui_hdr_info, sizeof ui_hdr_info, "%dC N%d/%d L%u%s%s", g_cores2 ? 2 : 1, synth_voices_on(), g_vlim,
                                       (unsigned)(g_lavg * 100.0f + 0.5f), g_fx_off ? "X" : rl ? "R" : "", g_eco ? "E" : "");
                 else if (sc == 1) snprintf(ui_hdr_info, sizeof ui_hdr_info, "OS%u FI%u DI%u", pc[BM_OSC], pc[BM_FIL], pc[BM_DIS]);
-                else if (sc == 2) snprintf(ui_hdr_info, sizeof ui_hdr_info, "M%u R%u A%u G%u", pc[BM_MOD], pc[BM_RT], pc[BM_AMP], pc[BM_GR]);
+                else if (sc == 2) snprintf(ui_hdr_info, sizeof ui_hdr_info, "M%u R%u A%u G%u", pc[BM_MO] + pc[BM_E2] + pc[BM_LF] + pc[BM_MX], pc[BM_RT], pc[BM_AMP], pc[BM_GR]);
                 else snprintf(ui_hdr_info, sizeof ui_hdr_info, "F1 %u F2 %u EC%u", pc[BM_FX1], pc[BM_FX2], pc[BM_EQC]);
             }
             gui_dirty(0, 0, GUI_W, HDR_DIRTY);
         }
+        bn_done:;
     }
 #endif
     if (!has_lower()) gui_symbol_set(&w_sym, sym_arg());

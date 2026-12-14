@@ -75,7 +75,7 @@ static inline __attribute__((always_inline)) float fmx_i(float a, float b) { ret
 /* bench builds (FMX_BENCH): where a voice's and the effects' time goes, module by module, on one sample in 17 (each mark reads
  * the cycle counter: on every sample it would itself be a part of the load). [0] [1] the cores' voices, [2] the effects;
  * each mark adds the time since the last one to a module. fmx_synth.c sets bn_s, sums and shows them (fmx_ui.c). */
-enum { BM_OSC, BM_FIL, BM_DIS, BM_MOD, BM_GR, BM_FX1, BM_FX2, BM_EQC, BM_RT, BM_AMP, BM_OH, BM_N };   /* RT: the routed patch; AMP: ENV1 and the output; OH: a mark's own time (two marks with nothing between), taken off the others */
+enum { BM_OSC, BM_FIL, BM_DIS, BM_MO, BM_E2, BM_LF, BM_MX, BM_GL, BM_GR, BM_FX1, BM_FX2, BM_EQC, BM_RT, BM_AMP, BM_OH, BM_N };   /* MO E2 LF MX GL: the modulations (the voice's opening, ENV2, the LFOs, the matrix and AGE, the glide); RT: the routed patch; AMP: ENV1 and the output; OH: a mark's own time (two marks with nothing between), taken off the others */
 #ifdef FMX_BENCH
 static uint32_t bn_m[3][BM_N], bn_n[3][BM_N], bn_t0[3];
 static int bn_s[3];
@@ -996,7 +996,12 @@ static inline __attribute__((always_inline)) int lfo_order(const lfo_p *l, int *
     for (i = 1; i < n; i++) for (j = i; j > 0 && l->pt[ord[j - 1]].x > l->pt[ord[j]].x; j--) { int tmp = ord[j]; ord[j] = ord[j - 1]; ord[j - 1] = tmp; }
     return n;
 }
-static FMX_HOT float lfo_shape_o(const lfo_p *l, const int *ord, int n, float ph)
+#ifdef FMX_BENCH
+#define FMX_HOT_B FMX_HOT2                            /* (bench builds: the marks fill the fast RAM; the pool runs code as fast, test9c) */
+#else
+#define FMX_HOT_B FMX_HOT
+#endif
+static FMX_HOT_B float lfo_shape_o(const lfo_p *l, const int *ord, int n, float ph)
 {
     int i;
     float x0, x1, y0, y1, t, u;
@@ -1995,6 +2000,7 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
         t1 = v->t1; t2 = v->t2; smod = ml[MD_SUS];
     }   /* the modulation's own settings: last sample's sums */
 
+    BM(core, BM_MO);
     if (!ctl) {                                       /* ECO, between the steps: the matrix's sums as the last step left them */
         if (mxon) {
             for (j = 0; j < mx_dn; j++) md[mx_dl[j]] = MSPAN[mx_dl[j]] * v->mlast[mx_dl[j]];
@@ -2007,12 +2013,14 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
         float chs = CE.sus * 0.70710678f * (X->cx + X->cz) + smod;   /* AGE and the matrix on both sustains */
         float es = g_eco ? 1.0f / ECR : 1.0f;         /* (ECO: a step is ECR samples' worth) */
         e2 = env_step(&v->e2, P0->a2 * t2 * es, P0->d2 * t2 * es, P0->s2 + chs, P0->r2 * t2 * es, P0->ca2, P0->cd2, P0->cr2, P0->loop2, 0);
+        BM(core, BM_E2);
         for (k = 0; k < 2; k++) {
             const lfo_p *l = &P0->lfo[k];
             float m = X->lm * (mxon ? e2z(8.0f * ml[k ? MD_LFO2RATE : MD_LFO1RATE]) : 1.0f);
             if (mx_lfo >> k & 1) lv[k] = lfo_step_m(&v->l[k], l, m);
             else { lfo_tick(&v->l[k], l, m); lv[k] = 0.0f; }   /* (nothing reads it) */
         }
+        BM(core, BM_LF);
         pit += CE.pitch * 0.01f * X->cx;               /* AGE: cents */
 
         if (mxon) {                                   /* THE MATRIX: the sources, then the sums */
@@ -2035,7 +2043,7 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
             v->ampg = ampg;
         }
     }
-    BM(core, BM_MOD);
+    BM(core, BM_MX);
     routed = cut != 0.0f || pit2 != 0.0f || fmx != 0.0f || CE.wave > 0.0f || mxon;
     if (routed) {                                     /* every route lands in a per-voice copy of the patch */
         {   int qm = 0;
@@ -2099,7 +2107,7 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
         v->f *= powf(v->ft / v->f, 1.0f - expf(-3.0f / (v->gt * FS + 1.0f)));
         if (fabsf(v->f / v->ft - 1.0f) < 1e-4f) v->f = v->ft;
     }
-    BM(core, BM_MOD);
+    BM(core, BM_GL);
     if (gran) {   /* THE GRANULAR ENGINE: grains of the sample instead of the oscillators, through its own filters and distortion;
                    * grains are born as long as the voice sounds (ENV1 is its amplifier); the pitch modulation reaches the grains
                    * born from now on (each grain keeps the pitch it was born with) */

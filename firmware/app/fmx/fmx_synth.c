@@ -17,7 +17,7 @@
 #endif
 #ifdef FMX_BENCH
 static uint32_t bn_voice, bn_chain, bn_frames, bn_voice_s, bn_chain_s, bn_frames_s, bn_resets, bn_notes;
-static uint32_t bn_ms[BM_N], bn_ctr;               /* the modules' time (proto.c: bn_m), on one sample in 17, over the last half second */
+static uint32_t bn_ms[BM_N], bn_ns[BM_N], bn_ctr;               /* the modules' time (proto.c: bn_m), on one sample in 17, over the last second; bn_ns: how many times each was measured */
 /* one sample in 17, each core counting its own: not 16, which is the control rate's period (the filters' coefficients, the
  * oscillators' tunings, every 16 samples) and ECO's (4): test 9 measured the same phase of it each time, the costly sample
  * or the cheap one, and a module could read more than the whole core */
@@ -590,13 +590,13 @@ static FMX_HOT void synth_render_(int32_t *out, int frames)
 #ifdef FMX_BENCH
         bn_voice += BN_NOW() - t0; bn_chain += bn_c1; bn_frames += (uint32_t)n;
         bn_ctr += (uint32_t)n;
-        if (bn_frames >= 22050u) {
+        if (bn_frames >= 44100u) {
             bn_voice_s = bn_voice; bn_chain_s = bn_chain; bn_frames_s = bn_frames; bn_voice = bn_chain = bn_frames = 0;
             {   /* each module's time less its marks' own (BM_OH: the mean of a mark with nothing measured) */
                 uint32_t oh = bn_n[0][BM_OH] ? bn_m[0][BM_OH] / bn_n[0][BM_OH] : 0u;
                 for (i = 0; i < BM_N; i++) {
                     uint32_t m = bn_m[0][i] + bn_m[1][i] + bn_m[2][i], c = (bn_n[0][i] + bn_n[1][i] + bn_n[2][i]) * oh;
-                    bn_ms[i] = i == BM_OH ? oh : m > c ? m - c : 0u;
+                    bn_ms[i] = i == BM_OH ? oh : m > c ? m - c : 0u; bn_ns[i] = bn_n[0][i] + bn_n[1][i] + bn_n[2][i];
                     bn_m[0][i] = bn_m[1][i] = bn_m[2][i] = 0; bn_n[0][i] = bn_n[1][i] = bn_n[2][i] = 0;
                 }
             }
