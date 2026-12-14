@@ -295,7 +295,7 @@ static uint32_t bn_c1;                      /* the second core's work this block
 #ifndef FMX_RAMBSS
 #define FMX_RAMBSS
 #endif
-static uint32_t bn_cal[7];
+static uint32_t bn_cal[7], bn_cal2[5];                     /* bn_cal2 (test16, the sixth screen): DIV, SQRT, LD STACK, EXPF, SINF */
 static volatile float bn_vf[2] = {1.0001f, 0.9999f};
 static void *bn_lpool[8];                                   /* (the app's own: in the pool on the FM-1) */
 static void *bn_lram[8] FMX_RAMBSS;                         /* (the main RAM) */
@@ -304,12 +304,13 @@ static void *volatile bn_sink;
 static __attribute__((noinline)) int bn_id(int x) { BN_K(x); return x; }
 static void bn_calibrate(void)
 {
-    uint32_t t, b[7], k;
+    uint32_t t, b[7], c[5], k;
     int r, i, q;
     float x, y;
     void *pa;
     for (k = 0; k < 8; k++) { bn_lpool[k] = &bn_lpool[k]; bn_lram[k] = &bn_lram[k]; }
     for (k = 0; k < 7; k++) b[k] = 0xffffffffu;
+    for (k = 0; k < 5; k++) c[k] = 0xffffffffu;
     for (r = 0; r < 8; r++) {
         y = bn_vf[1];
         x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) { BN_K(x); } t = plat_cycles() - t; if (t < b[0]) b[0] = t; bn_vf[0] = x;
@@ -329,10 +330,31 @@ static void bn_calibrate(void)
             for (i = 0; i < 64; i++) { BN_K(pp); c0 = pp[0]; c1 = pp[1]; c2 = pp[2]; c3 = pp[3]; BN_K(c0); BN_K(c1); BN_K(c2); BN_K(c3); }
             t = plat_cycles() - t; if (t < b[6]) b[6] = t; bn_sink = c0;
         }
+        /* test16: a float division and a square root, each waiting on the one before (osc_step took six divisions a
+         * sample: f / fs, x / n and sum / sqrtf(n), the sqrtf itself three divisions); a load from the stack, where the
+         * compiler puts what does not fit in the registers (osc_dec reads some thirty a sample back); expf and sinf as
+         * the voices call them (SQRT, EXPF and SINF are calls: CALL on the fifth screen is in them) */
+        x = bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) { x = x / y; BN_K(x); x = x / y; BN_K(x); x = x / y; BN_K(x); x = x / y; BN_K(x); }
+        t = plat_cycles() - t; if (t < c[0]) c[0] = t; bn_vf[0] = x;
+        x = bn_vf[0] + 1.0f; t = plat_cycles(); for (i = 0; i < 64; i++) { x = FMX_FAR(sqrtf)(x); BN_K(x); x = FMX_FAR(sqrtf)(x); BN_K(x); x = FMX_FAR(sqrtf)(x); BN_K(x); x = FMX_FAR(sqrtf)(x); BN_K(x); }
+        t = plat_cycles() - t; if (t < c[1]) c[1] = t; bn_vf[1] = y + x * 1e-12f;
+        {   void *volatile st[8]; void *sp_;
+            for (k = 0; k < 8; k++) st[k] = (void *)&st[(k + 1) & 7];
+            sp_ = (void *)&st[r & 7]; t = plat_cycles();
+            for (i = 0; i < 64; i++) { sp_ = *(void *volatile *)sp_; BN_K(sp_); sp_ = *(void *volatile *)sp_; BN_K(sp_); sp_ = *(void *volatile *)sp_; BN_K(sp_); sp_ = *(void *volatile *)sp_; BN_K(sp_); }
+            t = plat_cycles() - t; if (t < c[2]) c[2] = t; bn_sink = sp_;
+        }
+        x = 0.001f * bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) { x = 0.25f * FMX_FAR(expf)(x); BN_K(x); x = 0.25f * FMX_FAR(expf)(x); BN_K(x); x = 0.25f * FMX_FAR(expf)(x); BN_K(x); x = 0.25f * FMX_FAR(expf)(x); BN_K(x); }
+        t = plat_cycles() - t; if (t < c[3]) c[3] = t; bn_sink = (void *)(uintptr_t)(x > 0.0f);
+        x = 0.001f * bn_vf[0]; t = plat_cycles(); for (i = 0; i < 64; i++) { x = 0.5f * FMX_FAR(sinf)(x); BN_K(x); x = 0.5f * FMX_FAR(sinf)(x); BN_K(x); x = 0.5f * FMX_FAR(sinf)(x); BN_K(x); x = 0.5f * FMX_FAR(sinf)(x); BN_K(x); }
+        t = plat_cycles() - t; if (t < c[4]) c[4] = t; bn_sink = (void *)(uintptr_t)(x > 0.0f);
     }
     bn_cal[0] = (b[0] + 32u) / 64u;                                     /* LOOP: cycles a turn */
     for (k = 1; k < 7; k++)                                             /* the rest: tenths of a cycle a step (4 steps a turn) */
         bn_cal[k] = b[k] > b[0] ? ((b[k] - b[0]) * 10u + 128u) / 256u : 0u;
+    for (k = 0; k < 5; k++)                                             /* the sixth screen: the same, tenths of a cycle a step; EXPF and SINF with
+                                                                         * their multiplication (2 cycles) */
+        bn_cal2[k] = c[k] > b[0] ? ((c[k] - b[0]) * 10u + 128u) / 256u : 0u;
 }
 /* (test9c measured the processor's own costs once at the start, in cycles: a float division 12, a multiplication 1, expf 84;
  * code in the fast RAM, the pool and the flash alike; a load each address from the last 9, plain or main RAM. Taken out

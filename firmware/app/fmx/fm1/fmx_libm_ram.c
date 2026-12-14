@@ -2,6 +2,8 @@
 #define FMX_LIBM_RAM 1
 #undef FMX_LIBM_ATTR
 #define FMX_LIBM_ATTR __attribute__((section(".fast_text")))
+#undef FMX_LIBM_ATTR_COLD
+#define FMX_LIBM_ATTR_COLD __attribute__((section(".pool_text")))   /* (tanf: the filters' coefficients, every 16 samples; test16: the fast RAM was full) */
 #define acosf r_acosf
 #define asinf r_asinf
 #define atan2f r_atan2f
@@ -52,3 +54,4 @@ float sqrtf(float); float expf(float); float logf(float); float atan2f(float, fl
 #undef tanhf
 #undef FMX_LIBM_ATTR
 #define FMX_LIBM_ATTR
+#undef FMX_LIBM_ATTR_COLD

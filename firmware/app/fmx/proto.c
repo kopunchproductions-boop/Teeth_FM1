@@ -441,7 +441,10 @@ static FMX_HOT float hb_dn(hb_t *h, int lvl, float a, float b)
     return 0.5f * h->a[(h->q + d->nh / 2 - 1) & 15] + hb_even(h, d, b);
 }
 static void diode_tab_init(void);
-static void os_init(void) { diode_tab_init(); }
+/* the unison's level, 1 / sqrt(n), as the division by sqrt(n) it always was: the square roots worked out once, by the same
+ * sqrtf (on the FM-1 a sqrtf is three divisions, and osc_step took one every sample) */
+static float g_sqn[NU + 1];
+static void os_init(void) { int k; diode_tab_init(); for (k = 0; k <= NU; k++) g_sqn[k] = FMX_FAR(sqrtf)((float)k); }   /* (the RAM copy osc_step had inline, through a pointer: called from the flash) */
 /* THE GUARD'S RELIEF (fmx_synth.c): when the processor cannot keep up, before a voice is cut (and with one voice left, when
  * none can be), the sound is made cheaper a step at a time, and given back when there is room: the distortions' 2X off,
  * the oscillators' oversampling down to 1X, fewer unison voices, fewer grains at once (g_grmax, with the granular engine). */
@@ -1134,7 +1137,8 @@ typedef struct { float s[4], lps, fenv; float sv[10][2]; short cb[CBN]; int cbw;
                  int cr, cm; float cg, ck, cdm, c[10]; } filt_t;   /* cr: samples to the next coefficients (cm: for which mode); cg, ck, cdm, c: the coefficients */
 typedef struct { int on; float pos, inc; int len, age; float amp; float wc, ws, rc, rs, il; int in; } grain_t;   /* wc, ws: the Hann window's phase as a turning pointer (rc, rs: its step), no cosine a sample; il: 1 / len; in: it stays inside the sample all its life (read without the loop's checks) */
 typedef struct { grain_t g[GRN]; float timer, scanpos, env; int gate, active, maxactive; float ratio, ratio0; unsigned int rs; filt_t fl[2]; os_t os; int core;
-                 float ovl, ovs; } gvoice_t;   /* core: which of the two runs it; ovs: 1 / sqrt(OVERLAP) for the OVERLAP ovl */
+                 float ovl, ovs; uint32_t sck_a, sck_b; float scd; } gvoice_t;   /* core: which of the two runs it; ovs: 1 / sqrt(OVERLAP) for the OVERLAP ovl;
+                                                                                    * scd: SCAN's step a sample for the SCAN and rate whose bits are sck_a, sck_b */
 
 typedef struct {
     int stage;                                  /* 0 off, 1 attack, 2 decay/sustain, 3 release: follows ENV1 */
@@ -1143,6 +1147,7 @@ typedef struct {
     float lo[2], ld[2], ly[2]; int lk[2], lt[2], e2k;   /* a slow LFO's step every LSTEP samples (lo, ld: the output and its ramp, ly: where the ramp goes, the shape LSTEP samples on; lk: samples to the next); lt, e2k: an unread LFO's, ENV2's tick */
     int evid; unsigned age;
     float f, ft, gt, env;                       /* f: the pitch now; ft: where it is going; gt: the glide time (seconds to 95 %) */
+    uint32_t ifk_f, ifk_s; float ifs;           /* f / fs for the f and fs whose bits are ifk_f, ifk_s (osc_step: divided anew only when either changes) */
     float p1[NU], q1p[NU]; bl_t b1[NU];
     float p2, q2p; bl_t b2;
     float keep[NU][4];                          /* FM KEEP: each unison voice's demodulated fundamental (two two-pole low-passes) */
@@ -1324,8 +1329,11 @@ static inline __attribute__((always_inline)) void keep_clean(const patch_t *P, f
 static FMX_HOT float osc_step(voice_t *v, const patch_t *P, float fs)
 {
     int n = P->uni < 1 ? 1 : P->uni > g_uni_cap ? g_uni_cap : P->uni, k;
-    float ifs = v->f / fs;                                      /* (one division a sample, not one for each phase) */
-    float d1c = ifs;                                            /* osc 1 at the note: the sync master */
+    float ifs, d1c;
+    if (fbits(v->f) != v->ifk_f || fbits(fs) != v->ifk_s) { v->ifk_f = fbits(v->f); v->ifk_s = fbits(fs); v->ifs = v->f / fs; }
+    ifs = v->ifs;                                               /* (the same f / fs, divided only when the pitch or the rate changes:
+                                                                 * a division is the slowest of the processor's float steps) */
+    d1c = ifs;                                            /* osc 1 at the note: the sync master */
     float d2 = ifs * v->o2m;
     float dm = ifs * P->fmratio, beta = P->fm;
     float o1, o2, sum = 0.0f, p2n, q2, tm = 0.0f, xs = 0.0f, pmn, mod, fmv, s2;
@@ -1400,10 +1408,10 @@ static FMX_HOT float osc_step(voice_t *v, const patch_t *P, float fs)
         sum += ok;
         if (FGT0(P->xm12)) xs += P->xsrc ? ok : sinf(TWO_PI * q1);
     }
-    v->x1 = xs / (float)n;
+    v->x1 = n == 1 ? xs : xs / (float)n;              /* (x / 1 is x: no division for one voice) */
     v->x2 = FGT0(P->xm21) ? (P->xsrc ? o2 : s2) : 0.0f;
 
-    o1 = sum / sqrtf((float)n);
+    o1 = n == 1 ? sum : sum / g_sqn[n];                /* (sqrt(1) is 1 exactly, on the PC and on the FM-1) */
     if (FGT0(P->am)) o1 *= 1.0f - 0.5f * P->am * (1.0f - mod);
     if (FGT0(P->rm)) o1 *= 1.0f - P->rm + P->rm * mod;
     {   /* two buses: what goes to filter 1 and what goes to filter 2, by each oscillator's balance */
@@ -1775,7 +1783,8 @@ static FMX_HOT float gvoice_grains(gvoice_t *v, const gsample_t *s, const gran_p
     int k, na = 0;
     float out = 0.0f, len = p->size * 0.001f * FS;
     float sr = gsr(s);
-    v->scanpos += p->scan * sr / FS;
+    if (fbits(p->scan) != v->sck_a || fbits(sr) != v->sck_b) { v->sck_a = fbits(p->scan); v->sck_b = fbits(sr); v->scd = p->scan * sr / FS; }
+    v->scanpos += v->scd;                             /* (the same step, divided only when SCAN or the rate changes) */
     if (v->scanpos >= (float)s->n) v->scanpos -= (float)s->n;
     v->timer -= 1.0f;
     if (v->timer <= 0.0f && spawn) {

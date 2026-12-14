@@ -1225,7 +1225,7 @@ static void page_show(void)
  * changes the sound and the keys play. Big print, a second's figures at a time: % of a core (all the voices together) and
  * cycles (a voice's, a sample; the effects': a sample) */
 static int bn_view, bn_scr;
-#define BN_SCR 5
+#define BN_SCR 6
 static gui_widget_t bnw;
 static void bn_row(int r, const char *name, const char *a, const char *b)
 {
@@ -1275,6 +1275,10 @@ static void bn_draw(gui_widget_t *w)
         int k;
         snprintf(b, sizeof b, "%u", (unsigned)bn_cal[0]); bn_row(0, nm[0], 0, b);
         for (k = 1; k < 7; k++) { snprintf(b, sizeof b, "%u.%u", (unsigned)bn_cal[k] / 10u, (unsigned)bn_cal[k] % 10u); bn_row(k, nm[k], 0, b); }
+    } else if (bn_scr == 5) {                         /* test16: the processor, more of it (bn_calibrate): cycles a step */
+        static const char *const nm[5] = {"DIV", "SQRT", "LD STACK", "EXPF", "SINF"};
+        int k;
+        for (k = 0; k < 5; k++) { snprintf(b, sizeof b, "%u.%u", (unsigned)bn_cal2[k] / 10u, (unsigned)bn_cal2[k] % 10u); bn_row(k, nm[k], 0, b); }
     } else {
         bn_mod(0, "FX 1", BM_FX1); bn_mod(1, "FX 2", BM_FX2); bn_mod(2, "EQ+CLIP", BM_EQC);
     }

@@ -7,6 +7,9 @@
 #ifndef FMX_LIBM_ATTR
 #define FMX_LIBM_ATTR
 #endif
+#ifndef FMX_LIBM_ATTR_COLD                       /* (the ones only the coefficients call, at the control rate: the RAM copy in the pool) */
+#define FMX_LIBM_ATTR_COLD FMX_LIBM_ATTR
+#endif
 #ifndef FMX_LIBM_RAM
 #include "../../../../web/fmx/libc/include/math.h"
 
@@ -58,7 +61,7 @@ FMX_LIBM_ATTR float cosf(float x)
     r = reduce(x, &q);
     switch (q) { case 0: return kcos(r); case 1: return -ksin(r); case 2: return -kcos(r); default: return ksin(r); }
 }
-FMX_LIBM_ATTR float tanf(float x)
+FMX_LIBM_ATTR_COLD float tanf(float x)
 {
     int q; float r, s, c;
     if (!__builtin_isfinite(x)) return __builtin_nanf("");
