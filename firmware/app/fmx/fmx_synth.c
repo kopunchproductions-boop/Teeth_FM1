@@ -489,7 +489,13 @@ static int guard_relieve(int on)
 {
     if (on == 0) return FMX_FAR(guard_relieve_fx)();   /* nothing sounds: only the effects can be made cheaper */
     if (P.engine == ENG_GRAN && P.gsmp) {
-        if (g_grmax > 4) { g_grmax = g_grmax * 2 / 3; if (g_grmax < 4) g_grmax = 4; return 1; }   /* the cloud thins (24, 16, 10, 6, 4 at once), no note is lost */
+        /* test19: a voice in its release goes first (the quietest; never the note just played), then the cloud thins by a
+         * quarter at a time (24, 18, 13, 9, 6, 4 at once). Test18 thinned every voice's cloud first, by a third: a note played
+         * over another's release took GRAIN PAD down to 4 grains a voice, for a few percent (its load is mostly the effects),
+         * and so few grains came and went in lumps, a tremolo. */
+        int k;
+        if (on > 1) for (k = 0; k < NV; k++) if (VS[k].stage == 3) { g_vlim = on - 1; FMX_FAR(guard_cut)(); return 1; }
+        if (g_grmax > 4) { g_grmax = g_grmax * 3 / 4; if (g_grmax < 4) g_grmax = 4; return 1; }
         if (P.gr.gdist != D_OFF && P.gr.goversample && !g_dos_off) { g_dos_off = 1; return 1; }
         return FMX_FAR(guard_relieve_fx)();
     }
@@ -501,7 +507,7 @@ static int guard_relieve(int on)
     }
     return FMX_FAR(guard_relieve_fx)();
 }
-static void guard_restore(void)                     /* the other way: the voices first, then what was made cheaper, last taken first */
+static __attribute__((noinline)) void guard_restore(void)                     /* the other way: the voices first, then what was made cheaper, last taken first */
 {
     if (g_fx_off) g_fx_off = 0;
     else if (g_vlim < NV) {
@@ -515,7 +521,12 @@ static void guard_restore(void)                     /* the other way: the voices
     else if (g_uni_cap < NU) g_uni_cap++;
     else if (g_osc_cap < 8) g_osc_cap = 8;
     else if (g_dos_off) g_dos_off = 0;
-    else if (g_grmax < GRN) { g_grmax += 3; if (g_grmax > GRN) g_grmax = GRN; }
+    else if (g_grmax < GRN) {   /* the grains back only if the load, were it all theirs and grew with them, would stay under the
+                                 * restore's own 72 % (or under half): test18 gave them back a quarter second after the cap, the
+                                 * load rose past the limit again, and the cloud thinned and thickened over and over */
+        int n = g_grmax + 3 > GRN ? GRN : g_grmax + 3;
+        if (g_lavg < 0.5f || g_lavg * (float)n < 0.72f * (float)g_grmax) g_grmax = n;
+    }
 }
 static FMX_HOT void synth_render_(int32_t *out, int frames);
 /* The guard's clock is the time that passes (plat_par_cycles: TIMER4 on the FM-1, 24 MHz scaled to 360), not core 0's

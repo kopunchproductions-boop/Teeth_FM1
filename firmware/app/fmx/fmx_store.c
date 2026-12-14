@@ -21,7 +21,10 @@
 
 static char user_name[NUSER][NAME_LEN + 1];
 static uint8_t user_used[NUSER];
-static char store_buf[STORE_MAX];
+#ifndef FMX_RAMBSS
+#define FMX_RAMBSS
+#endif
+static char store_buf[STORE_MAX] FMX_RAMBSS;    /* (test19: in the main RAM on the FM-1, as the menus' tables: the pool is the sound's, and its code) */
 
 static int put_s(char *b, int n, int max, const char *s) { while (*s && n < max - 1) b[n++] = *s++; return n; }
 static int put_u(char *b, int n, int max, uint32_t v, int hex)

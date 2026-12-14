@@ -114,6 +114,14 @@ static FMX_HOT2 __attribute__((noinline)) float tanh_i(float x)   /* (one copy, 
     y = x * (135135.0f + z * (17325.0f + z * (378.0f + z))) / (135135.0f + z * (62370.0f + z * (3150.0f + 28.0f * z)));
     return y > 1.0f ? 1.0f : y < -1.0f ? -1.0f : y;
 }
+/* the same, inline: for the few places where a call a sample is a share worth the room (each copy about 100 B) */
+static inline __attribute__((always_inline)) float tanh_a(float x)
+{
+    float z = x * x, y;
+    if (z > 24.72f) return FGT0(x) ? 1.0f : -1.0f;
+    y = x * (135135.0f + z * (17325.0f + z * (378.0f + z))) / (135135.0f + z * (62370.0f + z * (3150.0f + 28.0f * z)));
+    return y > 1.0f ? 1.0f : y < -1.0f ? -1.0f : y;
+}
 #undef tanhf
 #define tanhf tanh_i
 typedef unsigned __attribute__((may_alias)) wa_u;     /* words that may stand for any type (else, with strict aliasing, the
@@ -1178,10 +1186,11 @@ static inline FMX_HOT2 void lfo_tick(lfo_t *s, const lfo_p *l, float m, float st
 #define CBS 21845.0f                            /* its samples are 16-bit, +-1.5 full scale (the feedback's saturation's ceiling) */
 #define CR 16                                   /* the control rate: filter coefficients, detunings and the like every 16 samples (2.8 kHz) */
 typedef struct { float s[4], lps, fenv; float sv[10][2]; short cb[CBN]; int cbw; float apx, apy, cdl;
-                 int cr, cm; float cg, ck, cdm, c[10]; } filt_t;   /* cr: samples to the next coefficients (cm: for which mode); cg, ck, cdm, c: the coefficients */
+                 int cr, cm; float cg, ck, cdm, c[13]; } filt_t;   /* cr: samples to the next coefficients (cm: for which mode); cg, ck, cdm, c: the coefficients */
 typedef struct { int on; float pos, inc; int len, age; float amp; float wc, ws, rc, rs, il; int in; } grain_t;   /* wc, ws: the Hann window's phase as a turning pointer (rc, rs: its step), no cosine a sample; il: 1 / len; in: it stays inside the sample all its life (read without the loop's checks) */
 typedef struct { grain_t g[GRN]; float timer, scanpos, env; int gate, active, maxactive; float ratio, ratio0; unsigned int rs; filt_t fl[2]; os_t os; int core;
-                 float ovl, ovs; uint32_t sck_a, sck_b; float scd; } gvoice_t;   /* core: which of the two runs it; ovs: 1 / sqrt(OVERLAP) for the OVERLAP ovl;
+                 float ovl, ovs; uint32_t sck_a, sck_b; float scd, gcd; } gvoice_t;   /* core: which of the two runs it; ovs: 1 / sqrt(OVERLAP) for the OVERLAP ovl;
+                                                                                    * gcd: the level made up for the grains the guard holds back, less 1 (gvoice_grains);
                                                                                     * scd: SCAN's step a sample for the SCAN and rate whose bits are sck_a, sck_b */
 
 typedef struct {
@@ -1545,11 +1554,13 @@ static FMX_HOT2 float flt_303(filt_t *f, const filt_p *p, float acc, float x)
  * two stages in series: a first one with a fixed gentle Q and a second one that carries the resonance. The
  * band-pass integrator is limited softly, so a high resonance rings and then settles at a fixed level instead of
  * growing without bound. RES is exponential in Q: 0 is Q 0.5, 0.5 about Q 7, 1 about Q 100. */
-static inline FMX_HOT2 float svf_sat(float x) { return 1.5f * tanhf(x * (1.0f / 1.5f)); }
+static inline __attribute__((always_inline)) float svf_sat(float x) { return 1.5f * tanh_a(x * (1.0f / 1.5f)); }   /* (test19: inline, a call fewer, two with tanh's, each stage and sample) */
 
-static FMX_HOT float svf_stage(float *st, int mode, float g, float k, float x)
+/* a stage's three coefficients for g and k, worked out with the others (test19: the stage did it every sample, a division) */
+static FMX_HOT2 __attribute__((noinline)) void svf_k(float *a, float g, float k) { a[0] = 1.0f / (1.0f + g * (g + k)); a[1] = g * a[0]; a[2] = g * a[1]; }
+static FMX_HOT float svf_stage(float *st, int mode, const float *a, float k, float x)
 {
-    float a1 = 1.0f / (1.0f + g * (g + k)), a2 = g * a1, a3 = g * a2;
+    float a1 = a[0], a2 = a[1], a3 = a[2];
     float v3 = x - st[1], v1 = a1 * st[0] + a2 * v3, v2 = st[1] + a2 * st[0] + a3 * v3;
     st[0] = svf_sat(2.0f * v1 - st[0]);
     st[1] = 2.0f * v2 - st[1];
@@ -1569,23 +1580,24 @@ static FMX_HOT float svf_stage(float *st, int mode, float g, float k, float x)
  * the loud parts still scream. 0.7 is the scream as first made (it holds a release at full level almost to the end). Above
  * 0.7 the resonator's own damping is taken away as well, down to none at 1: it rings on by itself, a feedback howl that
  * outlasts the note for as long as the voice sounds. */
-typedef struct { float g, k, k0, fl; } scr_c;      /* a scream resonator's coefficients */
+typedef struct { float k0, fl, a1, a2, a3; } scr_c;      /* a scream resonator's coefficients (a1..a3: svf_k's, of its g and k) */
 static FMX_HOT2 void scream_coef(scr_c *c, float fc, float res, float ring)
 {
-    c->g = tanf(PI_F * (fc > 18000.0f ? 18000.0f : fc) / FS); c->k0 = 2.0f * powf(0.0015f, res); c->k = c->k0;
+    float g = tanf(PI_F * (fc > 18000.0f ? 18000.0f : fc) / FS), k;
+    c->k0 = 2.0f * powf(0.0015f, res); k = c->k0;
     c->fl = 1e-4f;
     if (ring < 0.7f) c->fl = 1e-4f * powf(3000.0f, (0.7f - (ring < 0.0f ? 0.0f : ring)) / 0.7f);
-    else if (ring > 0.7f) c->k = c->k0 * (1.0f - (fminf(ring, 1.0f) - 0.7f) / 0.3f);
+    else if (ring > 0.7f) k = c->k0 * (1.0f - (fminf(ring, 1.0f) - 0.7f) / 0.3f);
+    svf_k(&c->a1, g, k);
 }
 static FMX_HOT float scream_res(float st[2], float *env, const scr_c *c, float ring, float x)
 {
     const float lim = 1.5f;
-    float g = c->g, k = c->k, a1, a2, a3, v3, v1, v2, y, ay;
+    float a1 = c->a1, a2 = c->a2, a3 = c->a3, v3, v1, v2, y, ay;
     if (ring > 0.95f) x += 1e-6f * (rnd01() - 0.5f);   /* a breath of noise, so that an undamped resonator can start on its own (below
                                                        * 0.95 it still dies away, and the follower would lift the breath into a hiss) */
-    a1 = 1.0f / (1.0f + g * (g + k)); a2 = g * a1; a3 = g * a2;
     v3 = x - st[1]; v1 = a1 * st[0] + a2 * v3; v2 = st[1] + a2 * st[0] + a3 * v3;
-    st[0] = lim * tanhf((2.0f * v1 - st[0]) / lim);
+    st[0] = lim * tanh_a((2.0f * v1 - st[0]) / lim);
     st[1] = 2.0f * v2 - st[1];
     y = v1 * c->k0;                                   /* the band-pass only (scaled as at full damping, so the level does not jump with RING) */
     ay = fabsf(y);
@@ -1598,14 +1610,14 @@ static FMX_HOT float scream_res(float st[2], float *env, const scr_c *c, float r
  * harmonic series, a vocal, formant-like character). The two are summed with LEV2 as the level of the higher one
  * and clipped again so that they modulate each other, then a 12 dB low-pass above both. RES sets Q
  * (exponentially, up to Q 330), FDRIVE how hard the input hits the resonators, RING how the resonance holds on. */
-static FMX_HOT2 float scream_filter(float st[][2], const scr_c *c, float gl, float drive, float lev2, float ring, float x)
+static FMX_HOT2 float scream_filter(float st[][2], const scr_c *c, const float *gl, float drive, float lev2, float ring, float x)
 {   /* c: the lower resonator's coefficients, then the higher one's; gl: the low-pass above both */
     float y1, y2, y;
     x = 0.3f * tanhf(drive * x);
     y1 = scream_res(st[0], &st[2][0], &c[0], ring, x);
     y2 = scream_res(st[3], &st[2][1], &c[1], ring, x);
     y = tanhf(0.9f * (y1 + lev2 * y2));
-    return svf_stage(st[1], FM_LP, gl, 1.0f, y);
+    return svf_stage(st[1], FM_LP, gl, 1.0f, y);   /* (gl: the low-pass's svf_k) */
 }
 
 static FMX_HOT2 void notch_coef(float *gl, float *gh, float fc, float width)
@@ -1614,18 +1626,49 @@ static FMX_HOT2 void notch_coef(float *gl, float *gh, float fc, float width)
     *gl = tanf(PI_F * (fc / R < 10.0f ? 10.0f : fc / R > 18000.0f ? 18000.0f : fc / R) / FS);
     *gh = tanf(PI_F * (fc * R < 10.0f ? 10.0f : fc * R > 18000.0f ? 18000.0f : fc * R) / FS);
 }
-static FMX_HOT2 float notch_band(float st[][2], float gl, float gh, float kk, int n, float x)
-{
+static FMX_HOT2 float notch_band(float st[][2], const float *al, const float *ah, float kk, int n, float x)
+{   /* al, ah: the low-pass's and the high-pass's svf_k */
     float yl = x, yh = x;
     int i;
-    for (i = 0; i < n; i++) yl = svf_stage(st[i], FM_LP, gl, kk, yl);
-    for (i = 0; i < n; i++) yh = svf_stage(st[2 + i], FM_HP, gh, kk, yh);
+    for (i = 0; i < n; i++) yl = svf_stage(st[i], FM_LP, al, kk, yl);
+    for (i = 0; i < n; i++) yh = svf_stage(st[2 + i], FM_HP, ah, kk, yh);
     return yl + yh;
 }
 
+/* The multimode's coefficients for its mode (test19: each stage's svf_k here, not its division every sample; c holds only
+ * what the sample reads):
+ *   SCREAM: the two resonators (scr_c, 5 each), then the low-pass's svf_k (its corner an octave over the cutoff)
+ *   NOTCH, DNOTCH: the damping, then each band's low-pass and high-pass svf_k
+ *   BP: the peak's amount, then the high-pass's, the low-pass's and the peak's svf_k
+ *   the others: the gentle first stage's svf_k and the resonant one's */
+static FMX_HOT2 __attribute__((noinline)) void svf_coef(filt_t *f, const filt_p *p, float fc)
+{
+    float *c = f->c;
+    if (p->mode == FM_SCREAM) {
+        float top = fc * 2.0f;
+        scream_coef((scr_c *)&c[0], fc * p->ratio, p->res, p->ring);
+        scream_coef((scr_c *)&c[5], fc, p->res, p->ring);
+        svf_k(&c[10], tanf(PI_F * (top > 18000.0f ? 18000.0f : top) / FS), 1.0f);
+    } else if (p->mode == FM_NOTCH || p->mode == FM_DNOTCH) {
+        float gl, gh;
+        c[0] = 1.414f * powf(0.15f, p->res);
+        if (p->mode == FM_NOTCH) { notch_coef(&gl, &gh, fc, p->width); svf_k(&c[1], gl, c[0]); svf_k(&c[4], gh, c[0]); }
+        else {
+            float sp = exp2f(0.5f * p->spread);
+            notch_coef(&gl, &gh, fc / sp, p->width); svf_k(&c[1], gl, c[0]); svf_k(&c[4], gh, c[0]);
+            notch_coef(&gl, &gh, fc * sp, p->width); svf_k(&c[7], gl, c[0]); svf_k(&c[10], gh, c[0]);
+        }
+    } else if (p->mode == FM_BP) {
+        float h = exp2f(-0.5f * p->width), l = exp2f(0.5f * p->width);
+        svf_k(&c[1], tanf(PI_F * (fc * h < 10.0f ? 10.0f : fc * h) / FS), 1.414f);
+        svf_k(&c[4], tanf(PI_F * (fc * l > 18000.0f ? 18000.0f : fc * l) / FS), 1.414f);
+        c[0] = 0.5f / f->ck - 0.25f;
+        svf_k(&c[7], f->cg, f->ck);
+    } else { svf_k(&c[0], f->cg, 1.2f); svf_k(&c[3], f->cg, f->ck); }
+}
 static FMX_HOT float flt_svf(filt_t *f, const filt_p *p, float x)
 {
-    float g, k, y;
+    float k, y;
     if (--f->cr < 0 || f->cm != p->mode) {           /* the coefficients, at the control rate (and at once for a new mode) */
         float fc = p->cut * exp2f(p->envmod * 4.0f * f->fenv);
         f->cr = CR - 1; f->cm = p->mode;
@@ -1634,30 +1677,12 @@ static FMX_HOT float flt_svf(filt_t *f, const filt_p *p, float x)
         f->cg = tanf(PI_F * fc / FS);
         f->ck = 2.0f * powf(0.005f, p->res);
         f->cdm = expf(-3.0f / (p->decay * FS + 1.0f));
-        if (p->mode == FM_SCREAM) {                   /* c: the two resonators (4 each), then the low-pass above both */
-            float top = fc * 2.0f;
-            scream_coef((scr_c *)&f->c[0], fc * p->ratio, p->res, p->ring);
-            scream_coef((scr_c *)&f->c[4], fc, p->res, p->ring);
-            f->c[8] = tanf(PI_F * (top > 18000.0f ? 18000.0f : top) / FS);
-        } else if (p->mode == FM_NOTCH || p->mode == FM_DNOTCH) {   /* c: the damping, then each band's two corners */
-            f->c[0] = 1.414f * powf(0.15f, p->res);
-            if (p->mode == FM_NOTCH) notch_coef(&f->c[1], &f->c[2], fc, p->width);
-            else {
-                float sp = exp2f(0.5f * p->spread);
-                notch_coef(&f->c[1], &f->c[2], fc / sp, p->width);
-                notch_coef(&f->c[3], &f->c[4], fc * sp, p->width);
-            }
-        } else if (p->mode == FM_BP) {                /* c: the high-pass and low-pass corners, the peak's amount */
-            float h = exp2f(-0.5f * p->width), l = exp2f(0.5f * p->width);
-            f->c[0] = tanf(PI_F * (fc * h < 10.0f ? 10.0f : fc * h) / FS);
-            f->c[1] = tanf(PI_F * (fc * l > 18000.0f ? 18000.0f : fc * l) / FS);
-            f->c[2] = 0.5f / f->ck - 0.25f;
-        }
+        FMX_FAR(svf_coef)(f, p, fc);
     }
-    g = f->cg; k = f->ck;
-    x = tanhf(p->drive * x) / p->drive;
+    k = f->ck;
+    x = tanh_a(p->drive * x) / p->drive;
     if (p->mode == FM_SCREAM) {
-        y = scream_filter(f->sv, (const scr_c *)&f->c[0], f->c[8], p->drive, p->lev2, p->ring, x);
+        y = scream_filter(f->sv, (const scr_c *)&f->c[0], &f->c[10], p->drive, p->lev2, p->ring, x);
         f->fenv *= f->cdm;
         return y;
     }
@@ -1668,8 +1693,8 @@ static FMX_HOT float flt_svf(filt_t *f, const filt_p *p, float x)
          * of the two edge filters, which puts a peak at each edge of the rejected band. The double notch is two
          * of these in series, their centres FSPREAD octaves apart around the cutoff. */
         int n = p->slope >= 24 ? 2 : 1;
-        y = notch_band(f->sv, f->c[1], f->c[2], f->c[0], n, x);
-        if (p->mode == FM_DNOTCH) y = notch_band(f->sv + 4, f->c[3], f->c[4], f->c[0], n, y);
+        y = notch_band(f->sv, &f->c[1], &f->c[4], f->c[0], n, x);
+        if (p->mode == FM_DNOTCH) y = notch_band(f->sv + 4, &f->c[7], &f->c[10], f->c[0], n, y);
         f->fenv *= f->cdm;
         return y;
     }
@@ -1677,17 +1702,17 @@ static FMX_HOT float flt_svf(filt_t *f, const filt_p *p, float x)
                                  * each flank 12 or 24 dB/oct; the resonance is a peaking band-pass at the centre */
         int n = p->slope >= 24 ? 2 : 1, i;
         y = x;
-        for (i = 0; i < n; i++) y = svf_stage(f->sv[i], FM_HP, f->c[0], 1.414f, y);
-        for (i = 0; i < n; i++) y = svf_stage(f->sv[2 + i], FM_LP, f->c[1], 1.414f, y);
-        if (FGT0(f->c[2])) y += f->c[2] * svf_stage(f->sv[4], FM_BP, g, k, y);
+        for (i = 0; i < n; i++) y = svf_stage(f->sv[i], FM_HP, &f->c[1], 1.414f, y);
+        for (i = 0; i < n; i++) y = svf_stage(f->sv[2 + i], FM_LP, &f->c[4], 1.414f, y);
+        if (FGT0(f->c[0])) y += f->c[0] * svf_stage(f->sv[4], FM_BP, &f->c[7], k, y);
         f->fenv *= f->cdm;
         return y;
     }
     if (p->slope >= 24) {
-        y = svf_stage(f->sv[0], p->mode, g, 1.2f, x);
-        y = svf_stage(f->sv[1], p->mode, g, k, y);
+        y = svf_stage(f->sv[0], p->mode, &f->c[0], 1.2f, x);
+        y = svf_stage(f->sv[1], p->mode, &f->c[3], k, y);
     } else {
-        y = svf_stage(f->sv[1], p->mode, g, k, x);
+        y = svf_stage(f->sv[1], p->mode, &f->c[3], k, x);
     }
     f->fenv *= f->cdm;
     return y;
@@ -1773,6 +1798,7 @@ static FMX_HOT2 void gvoice_on(gvoice_t *v, const gsample_t *s, const gran_p *p,
     v->scanpos = p->pos * (float)s->n; v->timer = 0.0f; v->gate = 1; v->env = 0.0f; v->rs = seed ? seed : 1u;
     v->maxactive = 0; v->ovl = 0.0f;
     wzero(v->fl, sizeof v->fl); v->fl[0].fenv = v->fl[1].fenv = 1.0f;   /* the filters start clean, their own cutoff envelopes from the top */
+    v->gcd = 0.0f;                                    /* (the guard's make-up level, gvoice_grains: from nothing) */
     wzero(&v->os, sizeof v->os);
 }
 
@@ -1866,6 +1892,13 @@ static inline __attribute__((always_inline)) float grains_mix(gvoice_t *v, const
 /* (each its own function: inside the voice's, the compiler made the two loops one again, and short of registers) */
 static FMX_HOT2 __attribute__((noinline)) float grains_mix0(gvoice_t *v, const gsample_t *s, const gran_p *p) { return grains_mix(v, s, p, 0); }
 static FMX_HOT2 __attribute__((noinline)) float grains_mix1(gvoice_t *v, const gsample_t *s, const gran_p *p) { return grains_mix(v, s, p, 1); }
+static FMX_HOT2 __attribute__((noinline)) float gr_makeup(gvoice_t *v, const gran_p *p, float out)   /* (gvoice_grains, under the guard's cap) */
+{
+    float n = p->overlap < (float)GRN ? p->overlap : (float)GRN, t = n > (float)g_grmax ? sqrtf(n / (float)g_grmax) - 1.0f : 0.0f;
+    v->gcd += 0.002f * (t - v->gcd);
+    if (t == 0.0f && fabsf(v->gcd) < 1e-4f) v->gcd = 0.0f;
+    return out * (1.0f + v->gcd);
+}
 static FMX_HOT float gvoice_grains(gvoice_t *v, const gsample_t *s, const gran_p *p, int spawn)
 {
     int k, na = 0;
@@ -1898,7 +1931,12 @@ static FMX_HOT float gvoice_grains(gvoice_t *v, const gsample_t *s, const gran_p
     out = FGT0(p->shape) ? grains_mix1(v, s, p) : grains_mix0(v, s, p);   /* (two loops: SHAPE's test not made a grain) */
     if (na > v->maxactive) v->maxactive = na;
     if (p->overlap != v->ovl) { v->ovl = p->overlap; v->ovs = 1.0f / sqrtf(p->overlap); }   /* (a square root and a division a sample, before) */
-    return out * (p->gain * v->ovs);
+    out *= p->gain * v->ovs;
+    /* test19: with fewer grains than OVERLAP asks for (the guard's cap), the cloud's level as with them all (grains that do not
+     * line up add as their power: the square root of how many are missing), over about 10 ms: the cap thinned the sound and
+     * also lowered it, and a cap that came and went was heard as a tremolo. Nothing of this while the guard lets every grain sound. */
+    if (UNLIKELY(g_grmax < GRN || v->gcd != 0.0f)) out = gr_makeup(v, p, out);
+    return out;
 }
 
 /* the granular voice on its own (the engine's first prototype, and the tests): its own attack and release */

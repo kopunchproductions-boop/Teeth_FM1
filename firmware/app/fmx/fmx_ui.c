@@ -1869,6 +1869,9 @@ static void bench_setup(int k)
         P.ftype = F_SVF; P.fmode = FM_SCREAM; P.f2.type = F_SVF; P.f2.mode = FM_DNOTCH; P.route = RT_SERIAL;
         P.dist = D_CHEB; P.drive = 20.0f; P.oversample = 1; P.distpos = DP_MID; break;
     case 26: preset_load(8); break;                                                     /* PWM CHORD */
+    case 27: case 28:                                                                   /* INIT, unison 5, two filters (SCREAM + DNOTCH / NOTCH + BP), TUBE at 2X between them */
+        preset_load(0); P.uni = 5; P.detune = 25.0f; P.ftype = F_SVF; P.fmode = k == 27 ? FM_SCREAM : FM_NOTCH; P.f2.type = F_SVF; P.f2.mode = k == 27 ? FM_DNOTCH : FM_BP;
+        P.route = RT_SERIAL; P.dist = D_TUBE; P.drive = 6.0f; P.oversample = 1; P.distpos = DP_MID; break;
     }
     P.r = P.r > 0.3f ? P.r : 0.3f;
 }

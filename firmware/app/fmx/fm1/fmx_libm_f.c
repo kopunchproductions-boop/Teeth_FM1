@@ -7,7 +7,7 @@
 #ifndef FMX_LIBM_ATTR
 #define FMX_LIBM_ATTR
 #endif
-#ifndef FMX_LIBM_ATTR_COLD                       /* (the ones only the coefficients call, at the control rate: the RAM copy in the pool) */
+#ifndef FMX_LIBM_ATTR_COLD                       /* (the ones only the coefficients call, at the control rate: the RAM copy in the pool; test19: atanf, atan2f and rintf too) */
 #define FMX_LIBM_ATTR_COLD FMX_LIBM_ATTR
 #endif
 #ifndef FMX_LIBM_RAM
@@ -170,7 +170,7 @@ FMX_LIBM_ATTR float sinhf(float x) { float e = expf(x); return 0.5f * (e - 1.0f 
 #ifndef FMX_LIBM_RAM   /* (not in RAM: the DSP does not use it) */
 FMX_LIBM_ATTR float coshf(float x) { float e = expf(x); return 0.5f * (e + 1.0f / e); }
 #endif
-FMX_LIBM_ATTR float atanf(float x)
+FMX_LIBM_ATTR_COLD float atanf(float x)
 {
     float a = __builtin_fabsf(x), z, t, r;
     int inv = a > 1.0f;
@@ -184,7 +184,7 @@ FMX_LIBM_ATTR float atanf(float x)
     if (inv) r = 1.57079633f - r;
     return x < 0.0f ? -r : r;
 }
-FMX_LIBM_ATTR float atan2f(float y, float x)
+FMX_LIBM_ATTR_COLD float atan2f(float y, float x)
 {
     if (x > 0.0f) return atanf(y / x);
     if (x < 0.0f) return y >= 0.0f ? atanf(y / x) + 3.14159265f : atanf(y / x) - 3.14159265f;
@@ -226,7 +226,7 @@ FMX_LIBM_ATTR float sqrtf(float x)
     y = 0.5f * (y + x / y);
     return 0.5f * (y + x / y);
 }
-FMX_LIBM_ATTR float rintf(float x)
+FMX_LIBM_ATTR_COLD float rintf(float x)
 {   /* to nearest, ties to even */
     float a = __builtin_fabsf(x);                   /* the FPU rounds to nearest even: 2^23 added and taken away rounds a */
     if (!(a < 8388608.0f)) return x;
