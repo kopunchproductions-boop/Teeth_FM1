@@ -11,7 +11,8 @@
  *   GLO          voice, tempo, AGE, master   HOME      the first page
  *   PRESET       the sounds                  OCT- OCT+ octave
  *   PLAY         the sequencer: play / stop  REC       record into it (stopped: step by step, SEQ a rest;
- *                                                      playing: live); held while a knob turns: MIDI learn
+ *                                                      playing: live); held while a knob turns: MIDI learn;
+ *                                                      held, PLAY: the metronome on/off (SEQ: METRONOME)
  *
  * A section's button pressed again goes to its next page. Continuous controls show their value for a moment while
  * turned; selectors always show theirs; on/off parameters are lit buttons, A/B and A/B/C ones toggle switches. */
@@ -1225,7 +1226,7 @@ static void page_show(void)
 }
 
 #ifdef FMX_BENCH
-/* THE BENCH PAGE (bench builds): SEQ shows it and leaves it, ALGO or SELECT go through its four screens, PRESET still
+/* THE BENCH PAGE (bench builds): HOME held shows it and leaves it (any other button leaves it), ALGO or SELECT go through its four screens, PRESET still
  * changes the sound and the keys play. Big print, a second's figures at a time: % of a core (all the voices together) and
  * cycles (a voice's, a sample; the effects': a sample) */
 static int bn_view, bn_scr;
@@ -1664,7 +1665,7 @@ static void pages_arrange(void)
         "ENV 1  AMP", "+ENV 1  CURVES", "ENV 2", "+ENV 2  CURVES",
         "LFO 1", "+LFO 1  B", "LFO 1  SHAPE", "+LFO 1  POINTS", "LFO 2", "+LFO 2  B", "LFO 2  SHAPE", "+LFO 2  POINTS",
         "MATRIX",
-        "ARP", "+ARP  B", "SEQ", "+STEP", "STEP  MORE",
+        "ARP", "+ARP  B", "SEQ", "+STEP", "STEP  MORE", "+METRONOME",
         "EFFECTS", "_CHAIN", "FX 1", "_FX 1  B", "+FX 1  MORE", "FX 2", "_FX 2  B", "+FX 2  MORE", "EQ", "_EQ  B", "CLIPPER",
         "MACRO", "+AGE  MASTER", "VOICE", "+PLAY  CTRL", "MIDI", "+CC MAP"};
     int i, k, n = 0;
@@ -1692,6 +1693,7 @@ static void pages_arrange(void)
 
 /* ================================================================== the arpeggiator and the sequencer (fmx_seq.c) */
 static const char *const N_AMODE[AM_N] = {"UP", "DOWN", "UP-DOWN", "DOWN-UP", "RND ONCE"};
+static const char *const N_CLICK[MT_N] = {"OFF", "REC", "ON"};
 static const char *const N_SQRATE[SQ_NRATE] = {"1/4", "1/6", "1/8", "1/12", "1/16", "1/24", "1/32", "1/48", "1/64"};
 static void pct_text(const par_t *p, char *b, int n) { snprintf(b, (size_t)n, "%d %%", (int)lrintf(par_get(p))); }
 static sqstep_t *sel_step(void) { int i = sq_sel; return &SQ.st[i < 0 ? 0 : i >= SQ_N ? SQ_N - 1 : i]; }
@@ -1741,6 +1743,9 @@ static void build_seq_pages(void)
     sl = pB("SLIDE", 0); sl->geti = st_fl_geti; sl->seti = st_fl_seti; sl->ctx = (void *)(intptr_t)SF_SLIDE;
     ac = pB("ACCENT", 0); ac->geti = st_fl_geti; ac->seti = st_fl_seti; ac->ctx = (void *)(intptr_t)SF_ACC;
     addp("STEP  MORE", G_SEQ, SY_SEQ, EN_BOTH, st2, sl, ac, 0);
+    cl = pE("CLICK", &mt_mode, N_CLICK, MT_N, 0); cl->uionly = 2;   /* (the device's settings: kept whatever the sound) */
+    vl = pI("LEVEL", &mt_lvl, 0, 0, 100, U_PLAIN); vl->text = pct_text; vl->uionly = 2;
+    addp("METRONOME", G_SEQ, SY_SEQ, EN_BOTH, cl, vl, 0, 0);
 }
 static void sym_seq(int x, int y, int w, int h, int a)
 {   /* the 32 steps, two rows of 16: a note lit (an accent brighter, a slide joined to the step before), a rest a dash;
@@ -1806,6 +1811,11 @@ static void ui_buttons(void)
             ui_dirty_page = 1;
         }
     }
+    if ((dn & (1u << B_PLAY)) && (b & (1u << B_REC))) {   /* REC held, PLAY: the metronome on or off (PLAY does nothing else) */
+        rec_turned = 1; dn &= ~(1u << B_PLAY);
+        mt_mode = mt_mode == MT_OFF ? MT_REC : MT_OFF; prefs_due = now + 1500u;
+        msg_show(mt_mode ? "CLICK REC" : "CLICK OFF"); ui_dirty_page = 1;
+    }
     if (dn & ~(1u << B_REC)) learn_on = 0;            /* another button: not waiting any more */
     /* ARP: its pages; held half a second, the arpeggiator on or off */
     if (dn & (1u << B_ARP)) { arp_t0 = now; arp_long = 0; }
@@ -1815,7 +1825,14 @@ static void ui_buttons(void)
         ui_dirty_page = 1;
     }
     if ((up & (1u << B_ARP)) && !arp_long) group_go(G_ARP);
-#ifndef FMX_BENCH
+#ifdef FMX_BENCH
+    {   /* (bench: HOME held shows the bench page or leaves it; any other button leaves it) */
+        static uint32_t home_t0; static int home_long;
+        if (dn & (1u << B_HOME)) { home_t0 = now; home_long = 0; }
+        if ((b & (1u << B_HOME)) && !home_long && now - home_t0 >= 600u) { home_long = 1; bn_view = !bn_view; if (bn_view) bn_show(); else ui_dirty_page = 1; }
+        if (bn_view && (dn & ~(1u << B_HOME))) { bn_view = 0; ui_dirty_page = 1; }
+    }
+#endif
     /* SEQ: its pages (recording step by step: a rest); held, everything off (a stuck note, a runaway loop) */
     if (dn & (1u << B_SEQ)) { seq_t0 = now; seq_long = 0; }
     if ((b & (1u << B_SEQ)) && !seq_long && now - seq_t0 >= 600u) { seq_long = 1; iq_push(IQ_PANIC, 0, 0, 1); msg_show("ALL OFF"); }
@@ -1823,9 +1840,6 @@ static void ui_buttons(void)
         if (sq_rec && !sq_play) { iq_push(IQ_REST, 0, 0, 0); msg_show("REST"); }
         else group_go(G_SEQ);
     }
-#else
-    (void)seq_t0; (void)seq_long;
-#endif
     if (!dn) return;
     if (dn & (1u << B_SAVE)) {
         if (ui_saving) save_store(); else save_open();
@@ -1842,9 +1856,6 @@ static void ui_buttons(void)
     if (dn & (1u << B_GLO)) group_go(G_GLO);
     if (dn & (1u << B_HOME)) { ui_page = 0; while (!page_on(ui_page)) ui_page++; ui_row = 0; ui_sub = 0; ui_dirty_page = 1; }
     if (dn & (1u << B_PLAY)) iq_push(sq_play ? IQ_STOP : IQ_PLAY, 0, 0, 0);
-#ifdef FMX_BENCH
-    if (dn & (1u << B_SEQ)) { bn_view = !bn_view; if (bn_view) bn_show(); else ui_dirty_page = 1; }   /* (bench: the bench page) */
-#endif
 }
 
 static void ui_encoders(void)
@@ -1959,7 +1970,7 @@ void ravel_start(void)
 {
     synth_init();
     sq_default(); sq_reset();
-    g_clk = sq_clock;
+    g_clk = sq_clock; g_post = sq_post;
     build_pages();
     build_extra_pages();
     build_ccmap_page();

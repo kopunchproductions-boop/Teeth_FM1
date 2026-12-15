@@ -306,6 +306,39 @@ static void ck_clock(int32_t age)
     }
 }
 
+/* ---- the metronome (CLICK: OFF, REC: while recording, ON: while playing): a click each quarter from the sequence's
+ * start, higher on the first of four; mixed into the output after each piece (sq_post), nothing added when silent */
+enum { MT_OFF, MT_REC, MT_ON, MT_N };
+static int mt_mode = MT_REC, mt_lvl = 50;             /* (the device's settings: fmx_store.c prefs) */
+static int mt_at = -1, mt_left;                       /* a click starting this piece at frame mt_at; samples left */
+static float mt_c, mt_s, mt_cr, mt_sr, mt_a;
+static void mt_check(float q1, int n)
+{
+    float b, tb;
+    mt_at = -1;
+    if (!sq_play || ck_wait || mt_mode == MT_OFF || (mt_mode == MT_REC && !sq_rec) || q1 <= sq_q) return;
+    b = ceilf(sq_q - ps.org); tb = ps.org + b;
+    if (b < 0.0f || tb >= q1) return;
+    mt_at = (int)((tb - sq_q) / (q1 - sq_q) * (float)n); if (mt_at >= n) mt_at = n - 1;
+    {   int acc = ((int)b & 3) == 0;
+        float w = 6.2831853f * (acc ? 2000.0f : 1000.0f) / 44100.0f;
+        mt_cr = cosf(w); mt_sr = sinf(w);
+    }
+}
+static void sq_post(int32_t *o, int n)
+{
+    int i = 0;
+    if (mt_at >= 0) { i = mt_at; mt_at = -1; mt_c = 1.0f; mt_s = 0.0f; mt_a = (float)mt_lvl * (0.25f * 8388607.0f / 100.0f); mt_left = 1800; }
+    else if (mt_left <= 0) return;
+    for (; i < n && mt_left > 0; i++, mt_left--) {
+        float c = mt_c * mt_cr - mt_s * mt_sr, s = mt_s * mt_cr + mt_c * mt_sr;
+        int32_t v = (int32_t)(mt_a * s), l = o[2 * i] + v, r = o[2 * i + 1] + v;
+        mt_c = c; mt_s = s; mt_a *= 0.9965f;              /* (about 6.5 ms to fall by e: 40 ms to silence) */
+        o[2 * i] = l > 8388607 ? 8388607 : l < -8388607 ? -8388607 : l;
+        o[2 * i + 1] = r > 8388607 ? 8388607 : r < -8388607 ? -8388607 : r;
+    }
+}
+
 /* the render's clock: before each piece of a block (n frames) */
 static void sq_clock(int n)
 {
@@ -337,6 +370,7 @@ static void sq_clock(int n)
     {
         float q1 = sq_q + (float)n * (ext_on() ? 1.0f / (24.0f * ck_per) : g_bpm / (60.0f * 44100.0f));
         if (ck_wait) q1 = sq_q;                        /* (waiting for START's first clock) */
+        mt_check(q1, n);                               /* (from where the time is: before steps that start it) */
         for (guard = 0; guard < 64; guard++) {         /* everything due before the piece ends, in time order */
             float tm = q1;
             int kind = 0, k;

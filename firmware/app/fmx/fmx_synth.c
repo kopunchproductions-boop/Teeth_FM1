@@ -530,6 +530,7 @@ static __attribute__((noinline)) void guard_restore(void)                     /*
 }
 static FMX_HOT void synth_render_(int32_t *out, int frames);
 static void (*volatile g_clk)(int);               /* the sequencer's and arpeggiator's clock (fmx_seq.c), before each piece of a block */
+static void (*volatile g_post)(int32_t *, int);   /* the metronome (fmx_seq.c), into each piece's output */
 /* The guard's clock is the time that passes (plat_par_cycles: TIMER4 on the FM-1, 24 MHz scaled to 360), not core 0's
  * cycle counter: that counter is not verified on the hardware (fm1_perf.h), and were it to count faster than the clock it
  * would read a light load as a heavy one (test 3: even INIT held at two voices). The time that passes is what the deadline is in. */
@@ -689,6 +690,7 @@ static FMX_HOT void synth_render_(int32_t *out, int frames)
 #else
         (void)t0;
 #endif
+        if (g_post) g_post(out, n);
         out += 2 * n; frames -= n;
     }
     fx_peak = pk * 0.995f;
