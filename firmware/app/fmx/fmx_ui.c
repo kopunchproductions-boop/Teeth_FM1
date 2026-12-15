@@ -2006,7 +2006,7 @@ static void bench_setup(int k)
     case 27: case 28:                                                                   /* INIT, unison 5, two filters (SCREAM + DNOTCH / NOTCH + BP), TUBE at 2X between them */
         preset_load(0); P.uni = 5; P.detune = 25.0f; P.ftype = F_SVF; P.fmode = k == 27 ? FM_SCREAM : FM_NOTCH; P.f2.type = F_SVF; P.f2.mode = k == 27 ? FM_DNOTCH : FM_BP;
         P.route = RT_SERIAL; P.dist = D_TUBE; P.drive = 6.0f; P.oversample = 1; P.distpos = DP_MID; break;
-    case 29: {                                                                          /* test 23's freeze: osc 2, light FM from its wave, unison 2, ENV2 and LFO1 in the matrix, 2 NOTCH, SOFT, clipper; an arpeggio recorded, playing */
+    case 29: case 30: case 31: {                                                        /* test 23's freeze: osc 2, light FM from its wave, unison 2, ENV2 and LFO1 in the matrix, 2 NOTCH, SOFT, clipper; an arpeggio recorded, playing */
         static const int8_t A[16] = {48, 55, 60, 63, 67, 63, 60, 55, 48, 55, 60, 63, 67, 72, 67, 63};
         int i;
         preset_load(0); P.lvl2 = 0.8f; P.fm = 0.3f; P.fmsrc = 1; P.modwave = 1; P.xsrc = 1; P.uni = 2; P.detune = 15.0f;
@@ -2015,6 +2015,11 @@ static void bench_setup(int k)
         for (i = 0; i < SQ_N; i++) { st_clear(&SQ.st[i]); SQ.st[i].vel = 100; SQ.st[i].len = SQ_LEN_DEF; SQ.st[i].fl = 0; }
         for (i = 0; i < 16; i++) SQ.st[i].n[0] = A[i];
         SQ.len = 16; SQ.rate = 4;
+        if (k >= 30) {                                                                  /* test 25's measure on the FM-1: one note held (C3), the bench page up; 31: filter 2 ACID too */
+            if (k == 31) ft_set(&FR[1], FT_ACID);
+            iq_push(IQ_ON, 48, 100, 0);
+            bn_view = 1;
+        }
         break;
     }
     }
