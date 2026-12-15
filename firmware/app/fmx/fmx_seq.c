@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-/* The step sequencer (mono, up to 32 steps) and the arpeggiator, saved with the sound.
+/* The step sequencer (up to 128 steps of up to 4 notes) and the arpeggiator, saved with the sound.
  *
  * Both run in the render: sq_clock is called before each 64-frame piece of a block (synth_render_), so a step lands
  * within 1.5 ms of its time. The notes played (the panel's keys, MIDI IN) come in through sq_in_on / sq_in_off: to the
@@ -10,11 +10,24 @@
  * STOP and CONTINUE start and stop the sequencer). A rate is a fraction of a quarter; SWING delays every second step:
  * 50 % straight, 66 % triplet feel, 100 % almost onto the next step.
  *
- * RECORDING (REC): stopped, each note played is written on the selected step and the next is selected (SEQ: a rest);
- * playing, each note is written on the nearest step (velocity, and its length as the step's gate). */
-#define SQ_N 32
+ * RECORDING (REC): stopped, the notes played together (a chord) are written on the selected step and the next is
+ * selected (SEQ: a rest); playing, each note is written on the nearest step (velocity, and its length as the step's
+ * gate), the notes of one pass on one step together. With the arpeggiator on, playing, what it plays is recorded (not
+ * the keys): its notes on the nearest steps, the steps it passes silent made rests. */
+#define SQ_N 128
+#define SQ_P 4                                                      /* notes a step */
 enum { SF_SLIDE = 1, SF_ACC = 2 };
-typedef struct { int8_t note; uint8_t vel, gate, fl; } sqstep_t;    /* note -1: a rest; gate 1..150 % of a step */
+typedef struct { int8_t n[SQ_P]; uint8_t vel, fl; uint16_t gate; } sqstep_t;   /* n[0] -1: a rest (the notes from n[0]
+                                                                                 * on); gate 1..400 % of a step */
+static int st_cnt(const sqstep_t *s) { int k = 0; while (k < SQ_P && s->n[k] >= 0) k++; return k; }
+static void st_clear(sqstep_t *s) { int k; for (k = 0; k < SQ_P; k++) s->n[k] = -1; }
+static void st_add(sqstep_t *s, int note)
+{
+    int k, c = st_cnt(s);
+    for (k = 0; k < c; k++) if (s->n[k] == note) return;
+    if (c == SQ_P) c = SQ_P - 1;                                    /* (full: the last one gives way) */
+    s->n[c] = (int8_t)note;
+}
 typedef struct {
     sqstep_t st[SQ_N];
     int len, rate, swing;                                           /* steps; rate: SQ_RATE's index; swing 50..100 % */
@@ -32,11 +45,11 @@ static void sq_default(void)        /* a new sound's pattern: 16 steps of 1/16 (
     static const uint8_t S[16] = {0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1};
     int k;
     memset(&SQ, 0, sizeof SQ);
-    for (k = 0; k < SQ_N; k++) { SQ.st[k].note = -1; SQ.st[k].vel = 100; SQ.st[k].gate = 50; }
+    for (k = 0; k < SQ_N; k++) { st_clear(&SQ.st[k]); SQ.st[k].vel = 100; SQ.st[k].gate = 50; }
     for (k = 0; k < 16; k++) {
         sqstep_t *s = &SQ.st[k];
         if (N[k] == -1 && !S[k]) continue;
-        s->note = (int8_t)(36 + N[k]); s->vel = A[k] ? 127 : 102; s->fl = (uint8_t)((A[k] ? SF_ACC : 0) | (S[k] ? SF_SLIDE : 0));
+        s->n[0] = (int8_t)(36 + N[k]); s->vel = A[k] ? 127 : 102; s->fl = (uint8_t)((A[k] ? SF_ACC : 0) | (S[k] ? SF_SLIDE : 0));
     }
     SQ.len = 16; SQ.rate = 4; SQ.swing = 50;
     SQ.a_mode = AM_UP; SQ.a_rate = 4; SQ.a_gate = 50; SQ.a_swing = 50; SQ.a_prob = 100;
@@ -54,8 +67,10 @@ static void sq_fix(void)
     for (k = 0; k < SQ_NI; k++) *SQ_INT[k] = clampi(*SQ_INT[k], LO[k], HI[k]);
     for (k = 0; k < SQ_N; k++) {
         sqstep_t *t = &SQ.st[k];
-        if (t->note < -1) t->note = -1;
-        t->vel = (uint8_t)clampi(t->vel, 1, 127); t->gate = (uint8_t)clampi(t->gate, 1, 150); t->fl &= SF_SLIDE | SF_ACC;
+        int8_t m[SQ_P]; int j, c = 0;
+        for (j = 0; j < SQ_P; j++) if (t->n[j] >= 0) m[c++] = t->n[j];   /* (the notes packed from n[0]) */
+        for (j = 0; j < SQ_P; j++) t->n[j] = j < c ? m[j] : -1;
+        t->vel = (uint8_t)clampi(t->vel, 1, 127); t->gate = (uint16_t)clampi(t->gate, 1, 400); t->fl &= SF_SLIDE | SF_ACC;
     }
 }
 
@@ -69,7 +84,7 @@ static void tr_off(int n) { SQ_TR(0, n, 0); synth_note_off_now(n); }
 #define synth_note_off_now tr_off
 #endif
 /* ---- the UI's requests, for the render */
-enum { IQ_ON, IQ_OFF, IQ_PLAY, IQ_STOP, IQ_REST, IQ_CLK, IQ_START, IQ_CONT, IQ_XSTOP, IQ_PANIC };
+enum { IQ_ON, IQ_OFF, IQ_PLAY, IQ_STOP, IQ_REST, IQ_CLK, IQ_START, IQ_CONT, IQ_XSTOP, IQ_PANIC, IQ_CLEAR };
 typedef struct { uint8_t type, note, vel; int32_t arg; } iqev_t;
 static iqev_t iq[64];
 static volatile unsigned iqw, iqr;
@@ -89,10 +104,11 @@ static uint32_t sq_samp;                             /* samples rendered */
 #endif
 #define SQ_WRAP 64.0f
 typedef struct { int8_t note; float t; } sqoff_t;    /* a note to end at time t */
+#define NOFF 16                                      /* (4 notes, a gate of 400 %: four steps of them sounding) */
 typedef struct {
     float org, next;                                 /* the grid's origin; the next step's time */
     int k;                                           /* the next step's number (its parity: swing) */
-    sqoff_t off[4];
+    sqoff_t off[NOFF];
 } sqplayer_t;
 static sqplayer_t ps, pa;                            /* the sequencer's, the arpeggiator's */
 static int ps_hold = -1;                             /* the sequencer's note held into a slide */
@@ -107,7 +123,10 @@ static float ck_per;                                 /* samples between clocks, 
 static int ck_wait;                                  /* START: the next clock is the first step */
 static int ext_on(void) { return sq_samp - ck_seen < 22050u && ck_per > 0.0f; }
 /* recording */
-static int rc_note = -1, rc_idx; static float rc_t;
+typedef struct { int8_t note; uint8_t idx; float t; } rchold_t;   /* a key held, recorded: its step, when it began (live) */
+static rchold_t rc_h[8]; static int rc_n;
+static int rc_step;                                  /* step by step: the step the chord held goes on */
+static uint16_t rc_stamp[SQ_N];                      /* live: the pass (step number) a step was last written on */
 
 static float step_time(const sqplayer_t *p, int k, float d, int swing)
 {
@@ -118,15 +137,16 @@ static float step_time(const sqplayer_t *p, int k, float d, int swing)
 static void off_add(sqplayer_t *p, int note, float t)
 {
     int k, j = 0;
-    for (k = 0; k < 4; k++) if (p->off[k].note == note) { p->off[k].t = t; return; }
-    for (k = 0; k < 4; k++) if (p->off[k].note < 0) { j = k; break; } else if (p->off[k].t < p->off[j].t) j = k;
+    for (k = 0; k < NOFF; k++) if (p->off[k].note == note) { p->off[k].t = t; return; }
+    for (k = 0; k < NOFF; k++) if (p->off[k].note < 0) { j = k; break; } else if (p->off[k].t < p->off[j].t) j = k;
     if (p->off[j].note >= 0) synth_note_off_now(p->off[j].note);      /* (no room: the earliest ends now) */
     p->off[j].note = (int8_t)note; p->off[j].t = t;
 }
-static void off_cancel(sqplayer_t *p, int note) { int k; for (k = 0; k < 4; k++) if (p->off[k].note == note) p->off[k].note = -1; }
-static void off_all(sqplayer_t *p) { int k; for (k = 0; k < 4; k++) if (p->off[k].note >= 0) { synth_note_off_now(p->off[k].note); p->off[k].note = -1; } }
-static void player_reset(sqplayer_t *p) { int k; memset(p, 0, sizeof *p); for (k = 0; k < 4; k++) p->off[k].note = -1; }
+static void off_cancel(sqplayer_t *p, int note) { int k; for (k = 0; k < NOFF; k++) if (p->off[k].note == note) p->off[k].note = -1; }
+static void off_all(sqplayer_t *p) { int k; for (k = 0; k < NOFF; k++) if (p->off[k].note >= 0) { synth_note_off_now(p->off[k].note); p->off[k].note = -1; } }
+static void player_reset(sqplayer_t *p) { int k; memset(p, 0, sizeof *p); for (k = 0; k < NOFF; k++) p->off[k].note = -1; }
 
+static void rec_live(int note, int vel, int acc, float t, float gate);
 /* ---- the arpeggiator */
 static void arp_build(void)
 {
@@ -186,6 +206,7 @@ static void arp_step(void)
         off_cancel(&pa, n);
         synth_note_on_now(n, (float)arp_vel(n) / 127.0f, 0, 0);
         off_add(&pa, n, t + d * (float)SQ.a_gate / 100.0f);
+        if (sq_rec && sq_play) rec_live(n, arp_vel(n), 0, t, (float)SQ.a_gate * d / SQ_RATE[SQ.rate]);   /* recording the arpeggio */
     }
 }
 
@@ -200,6 +221,7 @@ static void seq_start(int at_once)
 {
     seq_stop();
     player_reset(&ps);
+    memset(rc_stamp, 0xff, sizeof rc_stamp);
     ps.org = at_once || !ext_on() ? sq_q : ceilf(sq_q - 0.001f);   /* with the MIDI clock: from the next beat */
     ps.k = 0; ps.next = ps.org;
     sq_play = 1;
@@ -207,57 +229,91 @@ static void seq_start(int at_once)
 static void seq_step(void)
 {
     float d = SQ_RATE[SQ.rate], t = ps.next;
-    int len = SQ.len < 1 ? 1 : SQ.len > SQ_N ? SQ_N : SQ.len, i = ps.k % len;
-    const sqstep_t *s = &SQ.st[i], *nx = &SQ.st[(i + 1) % len];
+    int len = SQ.len < 1 ? 1 : SQ.len > SQ_N ? SQ_N : SQ.len, kk = ps.k, i = kk % len, c, j;
+    sqstep_t *s = &SQ.st[i];
+    const sqstep_t *nx = &SQ.st[(i + 1) % len];
     ps.k++;
     ps.next = step_time(&ps, ps.k, d, SQ.swing);
     sq_pos = i;
-    if (rc_note >= 0 && rc_idx == i && sq_rec) return;   /* (being recorded now: it sounds already) */
-    if (s->note < 0) { if (ps_hold >= 0) { synth_note_off_now(ps_hold); ps_hold = -1; } return; }
-    {
-        int n = s->note, sl = (s->fl & SF_SLIDE) && ps_hold >= 0, prev = ps_hold;
+    if (sq_rec) {
+        if (rc_stamp[i] == (uint16_t)kk) return;       /* written on this pass already: it sounded as it was played */
+        if (SQ.a_on && a_run) { st_clear(s); s->fl = 0; if (ps_hold >= 0) { synth_note_off_now(ps_hold); ps_hold = -1; } return; }   /* (the arpeggio recorded: a rest where it plays nothing) */
+    }
+    c = st_cnt(s);
+    if (!c) { if (ps_hold >= 0) { synth_note_off_now(ps_hold); ps_hold = -1; } return; }
+    if (c == 1) {                                      /* one note: it can slide from the one before, or into the next */
+        int n = s->n[0], sl = (s->fl & SF_SLIDE) && ps_hold >= 0, prev = ps_hold;
         if (prev >= 0 && !sl) { synth_note_off_now(prev); prev = -1; }
         off_cancel(&ps, n);
         synth_note_on_now(n, (float)s->vel / 127.0f, (s->fl & SF_ACC) != 0, sl);
         if (prev >= 0 && prev != n) synth_note_off_now(prev);
         ps_hold = -1;
-        if (nx->note >= 0 && (nx->fl & SF_SLIDE)) ps_hold = n;   /* the next one slides from it: held until then */
+        if (st_cnt(nx) == 1 && (nx->fl & SF_SLIDE)) ps_hold = n;   /* the next one slides from it: held until then */
         else off_add(&ps, n, t + d * (float)s->gate / 100.0f);
+        return;
+    }
+    if (ps_hold >= 0) { synth_note_off_now(ps_hold); ps_hold = -1; }
+    for (j = 0; j < c; j++) {                          /* a chord */
+        off_cancel(&ps, s->n[j]);
+        synth_note_on_now(s->n[j], (float)s->vel / 127.0f, (s->fl & SF_ACC) != 0, 0);
+        off_add(&ps, s->n[j], t + d * (float)s->gate / 100.0f);
     }
 }
 
 /* ---- the notes played */
+static int sq_nearest(float t, int *kk)               /* live: the step nearest time t (its number, kk; its index) */
+{
+    float d = SQ_RATE[SQ.rate];
+    int len = SQ.len < 1 ? 1 : SQ.len > SQ_N ? SQ_N : SQ.len, k = ps.k - 1;
+    if (k < 0) k = 0;
+    if (t - step_time(&ps, k, d, SQ.swing) > 0.5f * d) k++;
+    *kk = k;
+    return k % len;
+}
+static void rec_live(int note, int vel, int acc, float t, float gate)   /* gate: % of a step; < 0 when the key's release sets it */
+{
+    int kk, i = sq_nearest(t, &kk);
+    sqstep_t *s = &SQ.st[i];
+    vel = vel < 1 ? 1 : vel > 127 ? 127 : vel;
+    if (rc_stamp[i] != (uint16_t)kk) {                 /* the first note of this pass here: what the step held goes */
+        rc_stamp[i] = (uint16_t)kk;
+        st_clear(s); s->vel = (uint8_t)vel; s->fl = acc ? SF_ACC : 0; s->gate = 1;
+    } else if (vel > s->vel) s->vel = (uint8_t)vel;
+    st_add(s, note);
+    if (gate >= 0.0f) { int g = (int)gate; g = g < 1 ? 1 : g > 400 ? 400 : g; if (g > s->gate) s->gate = (uint16_t)g; }
+    else if (rc_n < 8) { rc_h[rc_n].note = (int8_t)note; rc_h[rc_n].idx = (uint8_t)i; rc_h[rc_n].t = t; rc_n++; }
+}
 static void rec_on(int note, int vel, int acc)
 {
-    int len = SQ.len < 1 ? 1 : SQ.len > SQ_N ? SQ_N : SQ.len, i;
+    int len = SQ.len < 1 ? 1 : SQ.len > SQ_N ? SQ_N : SQ.len;
     sqstep_t *s;
-    if (sq_play) {                                     /* live: onto the nearest step */
-        float d = SQ_RATE[SQ.rate];
-        int k = ps.k - 1;
-        if (k < 0) k = 0;
-        if (sq_q - step_time(&ps, k, d, SQ.swing) > 0.5f * d) { k++; }
-        i = k % len;
-        rc_t = sq_q;
-    } else {                                           /* step by step: onto the selected one, then the next */
-        i = sq_sel < 0 || sq_sel >= len ? 0 : sq_sel;
-        sq_sel = (i + 1) % len;
-        rc_t = -1.0f;
+    if (sq_play) {                                     /* live (the arpeggiator on: what it plays is recorded instead) */
+        if (!SQ.a_on) rec_live(note, vel, acc, sq_q, -1.0f);
+        return;
     }
-    s = &SQ.st[i];
-    s->note = (int8_t)note; s->vel = (uint8_t)(vel < 1 ? 1 : vel > 127 ? 127 : vel);
-    s->fl = acc ? SF_ACC : 0;
-    if (rc_t < 0.0f) s->gate = 50;
-    rc_note = note; rc_idx = i;
+    vel = vel < 1 ? 1 : vel > 127 ? 127 : vel;
+    if (!rc_n) {                                       /* step by step: a new chord on the selected step, then the next */
+        rc_step = sq_sel < 0 || sq_sel >= len ? 0 : sq_sel;
+        sq_sel = (rc_step + 1) % len;
+        s = &SQ.st[rc_step];
+        st_clear(s); s->vel = (uint8_t)vel; s->fl = acc ? SF_ACC : 0; s->gate = 50;
+    } else { s = &SQ.st[rc_step]; if (vel > s->vel) s->vel = (uint8_t)vel; }
+    st_add(s, note);
+    if (rc_n < 8) { rc_h[rc_n].note = (int8_t)note; rc_h[rc_n].idx = (uint8_t)rc_step; rc_h[rc_n].t = -1.0f; rc_n++; }
 }
 static void rec_off(int note)
 {
-    if (note != rc_note) return;
-    if (rc_t >= 0.0f) {                                /* live: the step's gate, how long the note was held */
-        float l = (sq_q - rc_t) / SQ_RATE[SQ.rate] * 100.0f;
+    int k;
+    for (k = 0; k < rc_n; k++) if (rc_h[k].note == note) break;
+    if (k == rc_n) return;
+    if (rc_h[k].t >= 0.0f && sq_play) {                /* live: the step's gate, how long the note was held (the longest of a chord) */
+        float l = (sq_q - rc_h[k].t) / SQ_RATE[SQ.rate] * 100.0f;
+        sqstep_t *s = &SQ.st[rc_h[k].idx];
         if (l < 0.0f) l += SQ_WRAP / SQ_RATE[SQ.rate] * 100.0f;
-        SQ.st[rc_idx].gate = (uint8_t)(l < 1.0f ? 1.0f : l > 150.0f ? 150.0f : l);
+        l = l < 1.0f ? 1.0f : l > 400.0f ? 400.0f : l;
+        if ((int)l > s->gate) s->gate = (uint16_t)l;
     }
-    rc_note = -1;
+    rc_h[k] = rc_h[--rc_n];
 }
 static void sq_in_on(int note, int vel, int acc)
 {
@@ -267,7 +323,7 @@ static void sq_in_on(int note, int vel, int acc)
 }
 static void sq_in_off(int note)
 {
-    if (sq_rec) rec_off(note);
+    rec_off(note);                                     /* (REC turned off with a key held: the key is let go of all the same) */
     if (SQ.a_on) arp_remove(note);
     else synth_note_off_now(note);
 }
@@ -276,8 +332,8 @@ static void sq_wrap(void)
 {
     int k;
     sq_q -= SQ_WRAP; ps.org -= SQ_WRAP; ps.next -= SQ_WRAP; pa.org -= SQ_WRAP; pa.next -= SQ_WRAP;
-    if (rc_t >= 0.0f) rc_t -= SQ_WRAP;
-    for (k = 0; k < 4; k++) { ps.off[k].t -= SQ_WRAP; pa.off[k].t -= SQ_WRAP; }
+    for (k = 0; k < rc_n; k++) if (rc_h[k].t >= 0.0f) rc_h[k].t -= SQ_WRAP;
+    for (k = 0; k < NOFF; k++) { ps.off[k].t -= SQ_WRAP; pa.off[k].t -= SQ_WRAP; }
 }
 static void ck_clock(int32_t age)
 {
@@ -350,7 +406,14 @@ static void sq_clock(int n)
         case IQ_OFF: sq_in_off(e->note); break;
         case IQ_PLAY: seq_start(0); break;
         case IQ_STOP: seq_stop(); break;
-        case IQ_REST: if (sq_rec && !sq_play) { int len = SQ.len < 1 ? 1 : SQ.len; int i = sq_sel < 0 || sq_sel >= len ? 0 : sq_sel; SQ.st[i].note = -1; sq_sel = (i + 1) % len; } break;
+        case IQ_REST: if (sq_rec && !sq_play) { int len = SQ.len < 1 ? 1 : SQ.len; int i = sq_sel < 0 || sq_sel >= len ? 0 : sq_sel; st_clear(&SQ.st[i]); sq_sel = (i + 1) % len; } break;
+        case IQ_CLEAR: {                               /* CLEAR: every step a rest (here, not in the UI: the recorder writes them) */
+            int i;
+            for (i = 0; i < SQ_N; i++) { st_clear(&SQ.st[i]); SQ.st[i].vel = 100; SQ.st[i].gate = 50; SQ.st[i].fl = 0; }
+            memset(rc_stamp, 0xff, sizeof rc_stamp); rc_n = 0; sq_sel = 0;
+            if (ps_hold >= 0) { synth_note_off_now(ps_hold); ps_hold = -1; }
+            break;
+        }
         case IQ_CLK: ck_clock(e->arg); break;
         case IQ_START: ck_wait = 1; ck_tick = -1; seq_stop(); break;
         case IQ_CONT:                                  /* CONTINUE: on from the next step of the grid it had */
@@ -377,14 +440,14 @@ static void sq_clock(int n)
             sqplayer_t *pl[2] = {&ps, &pa};
             for (k = 0; k < 2; k++) {
                 int j;
-                for (j = 0; j < 4; j++) if (pl[k]->off[j].note >= 0 && pl[k]->off[j].t < tm) { tm = pl[k]->off[j].t; kind = 10 + k * 4 + j; }
+                for (j = 0; j < NOFF; j++) if (pl[k]->off[j].note >= 0 && pl[k]->off[j].t < tm) { tm = pl[k]->off[j].t; kind = 10 + k * NOFF + j; }
             }
             if (sq_play && ps.next < tm) { tm = ps.next; kind = 1; }
             if (a_run && pa.next < tm) { tm = pa.next; kind = 2; }
             if (!kind) break;
             if (kind == 1) seq_step();
             else if (kind == 2) arp_step();
-            else { sqoff_t *o = &pl[(kind - 10) / 4]->off[(kind - 10) & 3]; synth_note_off_now(o->note); o->note = -1; }
+            else { sqoff_t *o = &pl[(kind - 10) / NOFF]->off[(kind - 10) % NOFF]; synth_note_off_now(o->note); o->note = -1; }
         }
         sq_q = q1;
         if (!ext_on() && sq_q >= SQ_WRAP) sq_wrap();
@@ -395,5 +458,6 @@ static void sq_clock(int n)
 static void sq_reset(void)          /* (ravel_start) */
 {
     player_reset(&ps); player_reset(&pa);
-    an = 0; a_run = 0; a_dirty = 1; a_was = SQ.a_on; ps_hold = -1; sq_play = 0; sq_pos = -1;
+    an = 0; a_run = 0; a_dirty = 1; a_was = SQ.a_on; ps_hold = -1; sq_play = 0; sq_pos = -1; rc_n = 0;
+    memset(rc_stamp, 0xff, sizeof rc_stamp);
 }

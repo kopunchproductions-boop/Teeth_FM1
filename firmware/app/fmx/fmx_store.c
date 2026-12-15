@@ -47,8 +47,17 @@ static int sound_encode(const char *name, char *b, int max)
     n = put_s(b, n, max, "\nbpm=");
     { union { float f; uint32_t u; } v = {g_bpm}; n = put_u(b, n, max, v.u, 1); }
     for (k = 0; k < SQ_NI; k++) { n = put_s(b, n, max, "\n"); n = put_s(b, n, max, SQ_KEY[k]); n = put_s(b, n, max, "="); n = put_i(b, n, max, *SQ_INT[k]); }
-    n = put_s(b, n, max, "\nsq=");                  /* the steps: note, velocity, gate, flags, two hex digits each */
-    for (k = 0; k < SQ_N; k++) { const sqstep_t *t = &SQ.st[k]; n = put_u(b, n, max, (uint32_t)(uint8_t)t->note << 24 | (uint32_t)t->vel << 16 | (uint32_t)t->gate << 8 | t->fl, 1); }
+    n = put_s(b, n, max, "\nsq2=");                 /* the steps up to the last with a note: its four notes (ff: none), then
+                                                      * velocity, flags (two hex digits each) and gate (four) */
+    {
+        int last = SQ_N;
+        while (last > 0 && SQ.st[last - 1].n[0] < 0) last--;
+        for (k = 0; k < last; k++) {
+            const sqstep_t *t = &SQ.st[k];
+            n = put_u(b, n, max, (uint32_t)(uint8_t)t->n[0] << 24 | (uint32_t)(uint8_t)t->n[1] << 16 | (uint32_t)(uint8_t)t->n[2] << 8 | (uint8_t)t->n[3], 1);
+            n = put_u(b, n, max, (uint32_t)t->vel << 24 | (uint32_t)t->fl << 16 | t->gate, 1);
+        }
+    }
     for (k = 0; k < FMX_NFIELDS; k++) {
         const fmx_field_t *f = &FMX_FIELDS[k];
         const uint8_t *p = (const uint8_t *)(f->chain ? (const void *)&C : (const void *)&P) + f->off;
@@ -81,11 +90,16 @@ static int sound_decode(const char *b, int len, char *name)
         if (eq >= le) continue;
         if (key_is("name", ln, eq)) { int i = 0; const char *s; for (s = eq + 1; s < le && i < NAME_LEN; s++) name[i++] = *s; name[i] = 0; continue; }
         if (key_is("sample", ln, eq)) { int k = get_int(eq + 1, le); P.gsmp = &SMPS[k < 0 || k >= FMX_NSMP ? 0 : k]; continue; }
-        if (key_is("sq", ln, eq)) {
-            const char *q = eq + 1; int k;
-            for (k = 0; k < SQ_N && q + 8 <= le; k++, q += 8) {
+        if (key_is("sq2", ln, eq) || key_is("sq", ln, eq)) {   /* (sq: test 20 and 21's, 32 mono steps of 8 hex digits) */
+            const char *q = eq + 1; int k, two = eq - ln == 3, w = two ? 16 : 8;
+            for (k = 0; k < SQ_N; k++) { st_clear(&SQ.st[k]); SQ.st[k].vel = 100; SQ.st[k].gate = 50; SQ.st[k].fl = 0; }
+            for (k = 0; k < SQ_N && q + w <= le; k++, q += w) {
                 uint32_t v = get_hex(q, q + 8); sqstep_t *t = &SQ.st[k];
-                t->note = (int8_t)(uint8_t)(v >> 24); t->vel = (uint8_t)(v >> 16); t->gate = (uint8_t)(v >> 8); t->fl = (uint8_t)v;
+                if (two) {
+                    uint32_t u = get_hex(q + 8, q + 16);
+                    t->n[0] = (int8_t)(uint8_t)(v >> 24); t->n[1] = (int8_t)(uint8_t)(v >> 16); t->n[2] = (int8_t)(uint8_t)(v >> 8); t->n[3] = (int8_t)(uint8_t)v;
+                    t->vel = (uint8_t)(u >> 24); t->fl = (uint8_t)(u >> 16); t->gate = (uint16_t)u;
+                } else { t->n[0] = (int8_t)(uint8_t)(v >> 24); t->vel = (uint8_t)(v >> 16); t->gate = (uint8_t)(v >> 8); t->fl = (uint8_t)v; }
             }
             continue;
         }

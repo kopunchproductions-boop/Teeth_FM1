@@ -3,7 +3,7 @@
  * material panel (gui/gui.c), and the buttons that move between them.
  *
  *   SELECT       a page's rows: the top row, the row below it, the second row (and its own lower row)
- *   ALGO         every page in turn
+ *   ALGO         every page in turn (the sequencer's pages: its section of 32 steps; SEQ again, the next page)
  *   EDIT         oscillators (or grains)     SCL       filters and drive
  *   ENV          envelopes                   LFO       LFOs
  *   ARP          the arpeggiator (held: on/off)            FX        effects, EQ, clipper
@@ -1094,6 +1094,7 @@ static void sym_mtx(int x, int y, int w, int h, int a)
         if (j == ui_mslot) gfx_seg((float)x + 12, (float)ly + 6, (float)x + 17, (float)ly + 6, 3.0f, GUI_INK);
     }
 }
+static int ui_sqv;                                  /* the sequencer's section on screen: steps 1-32, 33-64, 65-96, 97-128 (ALGO) */
 static int sym_arg_of(const page_t *g)
 {
     switch (g->sym) {
@@ -1113,7 +1114,11 @@ static int sym_arg_of(const page_t *g)
     case SY_CCMAP: return ccmap_arg();
     case SY_MACRO: { int k, j, h = 0; for (k = 0; k < 4; k++) { h = h * 131 + (int)(P.macro[k] * 100.0f); for (j = 0; j < 4; j++) h = h * 7 + P.mx[MS_M1 + k][j].dest; } return h & 0x7fffffff; }
     case SY_GRAIN: return ((int)P.gr.size * 37 + (int)(P.gr.overlap * 100.0f)) & 0x7fffffff;
-    case SY_SEQ: { int k; uint32_t h = (uint32_t)(SQ.len * 31 + sq_pos * 7 + sq_sel * 3 + sq_rec); for (k = 0; k < SQ_N; k++) h = h * 131u + (uint32_t)(uint8_t)SQ.st[k].note * 3u + SQ.st[k].fl; return (int)(h & 0x7fffffffu); }
+    case SY_SEQ: {   /* (the section shown: its 32 steps; the others only for where the play is) */
+        int k, j; uint32_t h = (uint32_t)(SQ.len * 31 + sq_pos * 7 + sq_sel * 3 + sq_rec + ui_sqv * 100003);
+        for (k = ui_sqv * 32; k < ui_sqv * 32 + 32; k++) { const sqstep_t *t = &SQ.st[k]; for (j = 0; j < SQ_P; j++) h = h * 131u + (uint32_t)(uint8_t)t->n[j]; h = h * 7u + t->fl + t->vel * 3u; }
+        return (int)(h & 0x7fffffffu);
+    }
     case SY_SAMPLE: return smp_index(P.gsmp) * 7919 + (int)(P.gr.pos * 1000.0f) * 3 + (int)(P.gr.scan * 100.0f);
     default: return 0;
     }
@@ -1699,28 +1704,37 @@ static void pct_text(const par_t *p, char *b, int n) { snprintf(b, (size_t)n, "%
 static sqstep_t *sel_step(void) { int i = sq_sel; return &SQ.st[i < 0 ? 0 : i >= SQ_N ? SQ_N - 1 : i]; }
 static float st_sel_getf(const par_t *p) { return (float)(sq_sel + 1); }
 static void st_sel_setf(const par_t *p, float v) { sq_sel = (int)lrintf(v) - 1; ui_dirty_page = 1; }
-static float st_note_getf(const par_t *p) { return (float)sel_step()->note; }
-static void st_note_setf(const par_t *p, float v) { sel_step()->note = (int8_t)lrintf(v); }
+static float st_note_getf(const par_t *p) { return (float)sel_step()->n[0]; }
+static void st_note_setf(const par_t *p, float v)   /* (the first note; REST: all of them) */
+{
+    sqstep_t *t = sel_step(); int m = (int)lrintf(v);
+    if (m < 0) st_clear(t); else t->n[0] = (int8_t)m;
+}
 static void st_note_text(const par_t *p, char *b, int n)
 {
     static const char *const NN[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
-    int v = sel_step()->note;
-    if (v < 0) snprintf(b, (size_t)n, "REST"); else snprintf(b, (size_t)n, "%s%d", NN[v % 12], v / 12 - 1);
+    const sqstep_t *t = sel_step(); int v = t->n[0], c = st_cnt(t);
+    if (v < 0) snprintf(b, (size_t)n, "REST");
+    else if (c > 1) snprintf(b, (size_t)n, "%s%d+%d", NN[v % 12], v / 12 - 1, c - 1);   /* a chord: its first note, and how many more */
+    else snprintf(b, (size_t)n, "%s%d", NN[v % 12], v / 12 - 1);
 }
 static float st_vel_getf(const par_t *p) { return (float)sel_step()->vel; }
 static void st_vel_setf(const par_t *p, float v) { sel_step()->vel = (uint8_t)lrintf(v); }
 static float st_gate_getf(const par_t *p) { return (float)sel_step()->gate; }
-static void st_gate_setf(const par_t *p, float v) { sel_step()->gate = (uint8_t)lrintf(v); }
+static void st_gate_setf(const par_t *p, float v) { sel_step()->gate = (uint16_t)lrintf(v); }
 static int st_fl_geti(const par_t *p) { return (sel_step()->fl & (int)(intptr_t)p->ctx) != 0; }
 static void st_fl_seti(const par_t *p, int k) { sqstep_t *t = sel_step(); t->fl = (uint8_t)(k ? t->fl | (int)(intptr_t)p->ctx : t->fl & ~(int)(intptr_t)p->ctx); }
 static int sq_clear_geti(const par_t *p) { return 0; }
-static void sq_clear_seti(const par_t *p, int k)
+static void sq_clear_seti(const par_t *p, int k)   /* CLEAR: either way it is turned (a CC: at 64 and over) */
 {
-    int i;
-    if (!k) return;
-    for (i = 0; i < SQ_N; i++) { SQ.st[i].note = -1; SQ.st[i].vel = 100; SQ.st[i].gate = 50; SQ.st[i].fl = 0; }
-    sq_sel = 0;
-    snprintf(ui_msg, sizeof ui_msg, "SEQ CLEARED"); ui_msg_until = plat_ms() + 1500u; ui_dirty_page = 1;
+    static uint32_t last;
+    uint32_t now = plat_ms();
+    (void)p; (void)k;
+    if (now - last < 400u) return;                  /* (one turn of several detents: once) */
+    last = now;
+    iq_push(IQ_CLEAR, 0, 0, 0);                      /* (the render clears it: the recorder writes the steps there) */
+    ui_sqv = 0;
+    snprintf(ui_msg, sizeof ui_msg, "SEQ CLEARED"); ui_msg_until = plat_ms() + 1500u; hdr_info();
 }
 static void build_seq_pages(void)
 {
@@ -1737,7 +1751,7 @@ static void build_seq_pages(void)
     st = pI("STEP", 0, 0, 1, SQ_N, U_PLAIN); st->getf = st_sel_getf; st->setf = st_sel_setf; st->uionly = 1;
     nt = pI("NOTE", 0, 0, -1, 127, U_PLAIN); nt->getf = st_note_getf; nt->setf = st_note_setf; nt->text = st_note_text;
     vl = pI("VELOCITY", 0, 0, 1, 127, U_PLAIN); vl->getf = st_vel_getf; vl->setf = st_vel_setf;
-    gt = pI("GATE", 0, 0, 1, 150, U_PLAIN); gt->getf = st_gate_getf; gt->setf = st_gate_setf; gt->text = pct_text;
+    gt = pI("GATE", 0, 0, 1, 400, U_PLAIN); gt->getf = st_gate_getf; gt->setf = st_gate_setf; gt->text = pct_text;
     addp("STEP", G_SEQ, SY_SEQ, EN_BOTH, st, nt, vl, gt);
     st2 = pI("STEP", 0, 0, 1, SQ_N, U_PLAIN); st2->getf = st_sel_getf; st2->setf = st_sel_setf; st2->uionly = 1;
     sl = pB("SLIDE", 0); sl->geti = st_fl_geti; sl->seti = st_fl_seti; sl->ctx = (void *)(intptr_t)SF_SLIDE;
@@ -1747,22 +1761,30 @@ static void build_seq_pages(void)
     vl = pI("LEVEL", &mt_lvl, 0, 0, 100, U_PLAIN); vl->text = pct_text; vl->uionly = 2;
     addp("METRONOME", G_SEQ, SY_SEQ, EN_BOTH, cl, vl, 0, 0);
 }
+static uint16_t off_col(void) { return GUI_RGB(78, 78, 74); }
 static void sym_seq(int x, int y, int w, int h, int a)
-{   /* the 32 steps, two rows of 16: a note lit (an accent brighter, a slide joined to the step before), a rest a dash;
-     * the step sounding marked under it, the one selected over it; past LENGTH, dim */
-    int k, cw = (w - 16) / 16, len = SQ.len, pos = sq_pos, sel = sq_sel;
+{   /* the section on screen (32 steps, two rows of 16): a note lit (an accent brighter, a slide joined to the step before,
+     * a chord split by a dark line a note), a rest a dash; the step sounding marked under it, the one selected over it;
+     * past LENGTH, dim. Under them the four sections: the one shown lit, the one playing marked */
+    int k, j, cw = (w - 16) / 16, len = SQ.len, pos = sq_pos, sel = sq_sel, v0 = ui_sqv * 32, sw = (w - 16 - 12) / 4;
     if (!gfx_clip_hits(x, y, w, h)) return;
-    for (k = 0; k < SQ_N; k++) {
+    for (k = v0; k < v0 + 32; k++) {
         const sqstep_t *s = &SQ.st[k];
-        int cx = x + 8 + (k & 15) * cw, cy = y + h / 2 - 22 + (k >> 4) * 26, on = k < len;
-        uint16_t off = GUI_RGB(78, 78, 74), c = !on ? off : s->fl & SF_ACC ? GUI_INK : GUI_SYMBOL;
-        if (s->note >= 0) {
+        int r = k - v0, cx = x + 8 + (r & 15) * cw, cy = y + h / 2 - 28 + (r >> 4) * 26, on = k < len, c = st_cnt(s);
+        uint16_t off = GUI_RGB(78, 78, 74), col = !on ? off : s->fl & SF_ACC ? GUI_INK : GUI_SYMBOL;
+        if (c) {
             int bh = 4 + (int)s->vel * 10 / 127;
-            gfx_fill(cx + 1, cy + 14 - bh, cw - 3, bh, c);
-            if ((s->fl & SF_SLIDE) && (k & 15)) gfx_fill(cx - 2, cy + 8, 3, 2, c);
+            gfx_fill(cx + 1, cy + 14 - bh, cw - 3, bh, col);
+            for (j = 1; j < c; j++) gfx_fill(cx + 1, cy + 14 - j * 3, cw - 3, 1, GUI_RGB(20, 20, 18));
+            if ((s->fl & SF_SLIDE) && (r & 15)) gfx_fill(cx - 2, cy + 8, 3, 2, col);
         } else gfx_fill(cx + 1, cy + 12, cw - 3, 2, on ? GUI_INK_DIM : off);
         if (k == pos) gfx_fill(cx + 1, cy + 17, cw - 3, 3, GUI_INK);
         if (k == sel) gfx_fill(cx + 1, cy - 3, cw - 3, 2, sq_rec ? 0xF8A2 : GUI_INK);
+    }
+    for (k = 0; k < 4; k++) {
+        int sx = x + 8 + k * (sw + 4), sy = y + h / 2 + 30, on = k * 32 < len;
+        gfx_fill(sx, sy, sw, 3, k == ui_sqv ? GUI_INK : on ? GUI_INK_DIM : off_col());
+        if (pos >= 0 && pos / 32 == k) gfx_fill(sx + sw / 2 - 3, sy + 5, 6, 3, GUI_INK);
     }
 }
 
@@ -1872,7 +1894,13 @@ static void ui_encoders(void)
     }
 #endif
     d = plat_enc(EN_ALGO);
-    if (d) { if (ui_saving) { ui_saving = 0; ui_dirty_page = 1; } else page_step(d > 0 ? 1 : -1); }
+    if (d) {
+        if (ui_saving) { ui_saving = 0; ui_dirty_page = 1; }
+        else if (cur()->group == G_SEQ) {               /* the sequencer's pages: ALGO the section of 32 steps (SEQ the pages) */
+            char m[24]; ui_sqv = (ui_sqv + (d > 0 ? 1 : 3)) & 3;
+            snprintf(m, sizeof m, "STEPS %d-%d", ui_sqv * 32 + 1, ui_sqv * 32 + 32); msg_show(m);
+        } else page_step(d > 0 ? 1 : -1);
+    }
     d = plat_enc(EN_SELECT);
     if (d && !ui_saving) {                               /* SELECT: the next part of the page (row 1, its lower row, row 2, row 2's lower row) */
         int st[4], n = 0, k, at = 0, now = cur_idx() * 2 + ui_sub, r2 = row2_idx(ui_page);
@@ -2081,6 +2109,11 @@ void ui_frame(void)
         bn_done:;
     }
 #endif
+    {   /* the step selected moved (recording step by step, STEP): its section on screen */
+        static int was_sel = -1;
+        int sl = sq_sel;
+        if (sl != was_sel) { was_sel = sl; if (sl >= 0 && sl < SQ_N) ui_sqv = sl / 32; }
+    }
     if (!has_lower()) gui_symbol_set(&w_sym, sym_arg());
     else if (lower() && lower()->drawn) gui_symbol_set(&w_sym, sym_arg_of(lower()));
     if (ui_msg[0] && (int32_t)(ui_msg_until - plat_ms()) <= 0) { ui_msg[0] = 0; hdr_info(); }

@@ -125,10 +125,15 @@ static void blit_one(int x, int y, int w, int h, const uint16_t *px)
     n = (uint32_t)(w * h);
     for (i = 0; i < n; i++)
         hsh = (hsh ^ px[i]) * 16777619u;
-    if (x == 0 && w == PLAT_W && (y % BLIT_ROWS) == 0) {
+    if (x == 0 && w == PLAT_W && (y % BLIT_ROWS) == 0 && h == BLIT_ROWS) {
         if (band_hash[y / BLIT_ROWS] == hsh)
             return;
         band_hash[y / BLIT_ROWS] = hsh;
+    } else {   /* a part of a band (or of several): what the screen holds there is no longer what the hash says, so the
+                * next whole band is sent whatever it holds (else a page drawn over a part drawn since could be skipped,
+                * the part left on screen: test 21, the sequencer's steps after a page change or CLEAR) */
+        int b0 = y / BLIT_ROWS, b1 = (y + h - 1) / BLIT_ROWS;
+        for (; b0 <= b1 && b0 < PLAT_H / BLIT_ROWS; b0++) band_hash[b0] = 0;
     }
     b = blit_buf[blit_k];
     blit_k ^= 1u;
