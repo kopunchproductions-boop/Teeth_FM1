@@ -9,11 +9,24 @@ Segnalazioni da valutare (nessuna modifica fatta finora).
    - Il motore granulare ha un elenco suo (`N_GFT`, 7 voci) senza ACID e senza COMB, per scelta
      (commento in proto.c: "no 303 and no comb").
    - Da chiarire: su quale motore e patch manca; e se manca anche col motore sottrattivo.
+   - Richiesta: reintrodurre COMB nel granulare se la CPU lo consente, eventualmente togliendo NOTCH e 2 NOTCH
+     dal granulare per fargli spazio.
 2. **Riverbero in autooscillazione.** Si innesca facilmente e diventa una drone machine: DAMP regola
    le frequenze del feedback. Sopra DAMP di circa 2,34 kHz l'oscillazione si ferma. Sotto questa soglia
    parte anche con DECAY al minimo.
    - È un effetto voluto: **va tenuto**. Ma va documentato, e forse reso controllabile (ad esempio un
      modo o un parametro a parte), senza togliere il comportamento attuale.
+
+   - **Causa (verificata, proto.c `reverb_run`):** DAMP (passa-basso) e LOW CUT (passa-alto) sono dentro il loop,
+     e il guadagno del loop viene alzato di `comp = 1 / (|LP(1 kHz)| * |HP(1 kHz)|)` perché DECAY valga a 1 kHz.
+     Con DAMP basso il passa-basso a 1 kHz attenua molto, comp diventa grande (DAMP 500: x2,26), e sotto 1 kHz,
+     dove il passa-basso lascia passare tutto, il guadagno del loop supera 1: il riverbero si autooscilla attorno
+     alla zona dove LP e HP si incrociano (per questo DAMP sposta l'altezza e LOW CUT interagisce). L'oscillazione
+     si ferma al fondo scala delle linee a 16 bit (`dl_q` satura): uscita wet circa 4 (x MIX), tosata.
+   - Soglie misurate sul PC (riverbero vero, impulso, 24 s): DECAY 3,8 SIZE 1,2 LOW CUT 100: oscilla con DAMP
+     sotto circa 2,0-2,2 kHz (sul dispositivo: 2,34). LOW CUT 400: sotto circa 1,0 kHz. DECAY 0,2 SIZE 1,0:
+     mai. DECAY 0,2 SIZE 0,3: sotto circa 0,9 kHz (con DECAY al minimo decide SIZE: linee corte, perdita per giro
+     piccola). Il delay ha DAMP e LOW CUT ma nessuna compensazione: per questo lì non succede.
 
 ## Ancora in sospeso dal piano CPU
 
