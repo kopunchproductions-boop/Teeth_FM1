@@ -1116,7 +1116,9 @@ static int sym_arg_of(const page_t *g)
     case SY_GRAIN: return ((int)P.gr.size * 37 + (int)(P.gr.overlap * 100.0f)) & 0x7fffffff;
     case SY_SEQ: {   /* (the section shown: its 32 steps; the others only for where the play is) */
         int k, j; uint32_t h = (uint32_t)(SQ.len * 31 + sq_pos * 7 + sq_sel * 3 + sq_rec + ui_sqv * 100003);
-        for (k = ui_sqv * 32; k < ui_sqv * 32 + 32; k++) { const sqstep_t *t = &SQ.st[k]; for (j = 0; j < SQ_P; j++) h = h * 131u + (uint32_t)(uint8_t)t->n[j]; h = h * 7u + t->fl + t->vel * 3u; }
+        for (k = ui_sqv * 32; k < ui_sqv * 32 + 32; k++) { const sqstep_t *t = &SQ.st[k]; for (j = 0; j < SQ_P; j++) h = h * 131u + (uint32_t)(uint8_t)t->n[j]; h = h * 7u + t->fl + t->vel * 3u + t->len * 1031u; }
+        for (k = 0; k < SQ_N; k++) h = h * 3u + SQ.st[k].len + (SQ.st[k].n[0] >= 0) * 64u;   /* (another section's long note reaches into this one) */
+        h = h * 31u + (uint32_t)SQ.rate;
         return (int)(h & 0x7fffffffu);
     }
     case SY_SAMPLE: return smp_index(P.gsmp) * 7919 + (int)(P.gr.pos * 1000.0f) * 3 + (int)(P.gr.scan * 100.0f);
@@ -1720,8 +1722,10 @@ static void st_note_text(const par_t *p, char *b, int n)
 }
 static float st_vel_getf(const par_t *p) { return (float)sel_step()->vel; }
 static void st_vel_setf(const par_t *p, float v) { sel_step()->vel = (uint8_t)lrintf(v); }
-static float st_gate_getf(const par_t *p) { return (float)sel_step()->gate; }
-static void st_gate_setf(const par_t *p, float v) { sel_step()->gate = (uint16_t)lrintf(v); }
+static const char *const N_SLEN[SQ_NLEN] = {"1/128", "1/64", "1/48", "1/32", "1/24", "1/16", "1/12", "1/16.", "1/8", "1/6", "1/8.",
+                                            "1/4", "1/4.", "1/2", "1/2.", "1", "1+1/4", "1+1/2", "2", "3", "4", "8"};   /* (whole notes; . dotted) */
+static int st_len_geti(const par_t *p) { return sel_step()->len; }
+static void st_len_seti(const par_t *p, int k) { sel_step()->len = (uint8_t)(k < 0 ? 0 : k >= SQ_NLEN ? SQ_NLEN - 1 : k); }
 static int st_fl_geti(const par_t *p) { return (sel_step()->fl & (int)(intptr_t)p->ctx) != 0; }
 static void st_fl_seti(const par_t *p, int k) { sqstep_t *t = sel_step(); t->fl = (uint8_t)(k ? t->fl | (int)(intptr_t)p->ctx : t->fl & ~(int)(intptr_t)p->ctx); }
 static int sq_clear_geti(const par_t *p) { return 0; }
@@ -1751,7 +1755,7 @@ static void build_seq_pages(void)
     st = pI("STEP", 0, 0, 1, SQ_N, U_PLAIN); st->getf = st_sel_getf; st->setf = st_sel_setf; st->uionly = 1;
     nt = pI("NOTE", 0, 0, -1, 127, U_PLAIN); nt->getf = st_note_getf; nt->setf = st_note_setf; nt->text = st_note_text;
     vl = pI("VELOCITY", 0, 0, 1, 127, U_PLAIN); vl->getf = st_vel_getf; vl->setf = st_vel_setf;
-    gt = pI("GATE", 0, 0, 1, 400, U_PLAIN); gt->getf = st_gate_getf; gt->setf = st_gate_setf; gt->text = pct_text;
+    gt = pE("NOTE LEN", 0, N_SLEN, SQ_NLEN, 0); gt->geti = st_len_geti; gt->seti = st_len_seti;   /* (a note value: Elektron's LEN) */
     addp("STEP", G_SEQ, SY_SEQ, EN_BOTH, st, nt, vl, gt);
     st2 = pI("STEP", 0, 0, 1, SQ_N, U_PLAIN); st2->getf = st_sel_getf; st2->setf = st_sel_setf; st2->uionly = 1;
     sl = pB("SLIDE", 0); sl->geti = st_fl_geti; sl->seti = st_fl_seti; sl->ctx = (void *)(intptr_t)SF_SLIDE;
@@ -1767,7 +1771,20 @@ static void sym_seq(int x, int y, int w, int h, int a)
      * a chord split by a dark line a note), a rest a dash; the step sounding marked under it, the one selected over it;
      * past LENGTH, dim. Under them the four sections: the one shown lit, the one playing marked */
     int k, j, cw = (w - 16) / 16, len = SQ.len, pos = sq_pos, sel = sq_sel, v0 = ui_sqv * 32, sw = (w - 16 - 12) / 4;
+    static uint8_t cov[SQ_N];
     if (!gfx_clip_hits(x, y, w, h)) return;
+    {   /* the steps a note before still sounds over (its LEN past its own step: on the sequence's loop) */
+        float d = SQ_RATE[SQ.rate];
+        int n = len < 1 ? 1 : len > SQ_N ? SQ_N : len;
+        memset(cov, 0, sizeof cov);
+        for (k = 0; k < n; k++) {
+            int m;
+            if (SQ.st[k].n[0] < 0) continue;
+            m = (int)ceilf(SQ_LEN[SQ.st[k].len] / d - 0.001f) - 1;   /* (the steps after it that begin before it ends) */
+            if (m > n - 1) m = n - 1;
+            for (j = 1; j <= m; j++) cov[(k + j) % n] = 1;
+        }
+    }
     for (k = v0; k < v0 + 32; k++) {
         const sqstep_t *s = &SQ.st[k];
         int r = k - v0, cx = x + 8 + (r & 15) * cw, cy = y + h / 2 - 28 + (r >> 4) * 26, on = k < len, c = st_cnt(s);
@@ -1778,6 +1795,7 @@ static void sym_seq(int x, int y, int w, int h, int a)
             for (j = 1; j < c; j++) gfx_fill(cx + 1, cy + 14 - j * 3, cw - 3, 1, GUI_RGB(20, 20, 18));
             if ((s->fl & SF_SLIDE) && (r & 15)) gfx_fill(cx - 2, cy + 8, 3, 2, col);
         } else gfx_fill(cx + 1, cy + 12, cw - 3, 2, on ? GUI_INK_DIM : off);
+        if (cov[k]) gfx_fill(cx - 1, cy + 15, cw + 1, 2, GUI_RGB(70, 170, 235));   /* under a long note (joined: one line) */
         if (k == pos) gfx_fill(cx + 1, cy + 17, cw - 3, 3, GUI_INK);
         if (k == sel) gfx_fill(cx + 1, cy - 3, cw - 3, 2, sq_rec ? 0xF8A2 : GUI_INK);
     }
