@@ -2006,6 +2006,17 @@ static void bench_setup(int k)
     case 27: case 28:                                                                   /* INIT, unison 5, two filters (SCREAM + DNOTCH / NOTCH + BP), TUBE at 2X between them */
         preset_load(0); P.uni = 5; P.detune = 25.0f; P.ftype = F_SVF; P.fmode = k == 27 ? FM_SCREAM : FM_NOTCH; P.f2.type = F_SVF; P.f2.mode = k == 27 ? FM_DNOTCH : FM_BP;
         P.route = RT_SERIAL; P.dist = D_TUBE; P.drive = 6.0f; P.oversample = 1; P.distpos = DP_MID; break;
+    case 29: {                                                                          /* test 23's freeze: osc 2, light FM from its wave, unison 2, ENV2 and LFO1 in the matrix, 2 NOTCH, SOFT, clipper; an arpeggio recorded, playing */
+        static const int8_t A[16] = {48, 55, 60, 63, 67, 63, 60, 55, 48, 55, 60, 63, 67, 72, 67, 63};
+        int i;
+        preset_load(0); P.lvl2 = 0.8f; P.fm = 0.3f; P.fmsrc = 1; P.modwave = 1; P.xsrc = 1; P.uni = 2; P.detune = 15.0f;
+        mx_route(&P, MS_ENV2, MD_CUT, 2.0f); mx_route(&P, MS_LFO1, MD_PITCH2, 0.3f);
+        P.ftype = F_SVF; P.fmode = FM_DNOTCH; P.dist = D_SOFT; P.drive = 4.0f; P.mix = 1.0f; C.clip_on = 1;
+        for (i = 0; i < SQ_N; i++) { st_clear(&SQ.st[i]); SQ.st[i].vel = 100; SQ.st[i].len = SQ_LEN_DEF; SQ.st[i].fl = 0; }
+        for (i = 0; i < 16; i++) SQ.st[i].n[0] = A[i];
+        SQ.len = 16; SQ.rate = 4;
+        break;
+    }
     }
     P.r = P.r > 0.3f ? P.r : 0.3f;
 }
@@ -2127,6 +2138,11 @@ void ui_frame(void)
         bn_done:;
     }
 #endif
+    {   /* the guard's last step (fmx_synth.c): the sound silenced, the processor too busy for even one voice; said */
+        static int was_over;
+        if (!g_vlim && !was_over) msg_show("CPU OVERLOAD");
+        was_over = !g_vlim;
+    }
     {   /* the step selected moved (recording step by step, STEP): its section on screen */
         static int was_sel = -1;
         int sl = sq_sel;

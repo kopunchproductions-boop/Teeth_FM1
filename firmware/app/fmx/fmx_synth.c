@@ -35,13 +35,15 @@ static voice_t VS[NV];
  * sounds, the voices are cut to one fewer (the oldest of the busier core ends with a 2 ms fade), and a new note then takes
  * the oldest voice instead of a free one; under 75 %, one more voice is allowed every quarter second. One voice is never
  * cut. */
-static int g_vlim = NV;                     /* the voices allowed now */
+static int g_vlim = NV;                     /* the voices allowed now (0: the last step, a single voice too heavy for the processor) */
+static int g_eco_g;                         /* the guard's ECO, when one voice and no effects are still too much */
 static int g_settle;                        /* samples before the guard takes another step */
 static int g_backoff;                       /* the guard's overloads since the sound was loaded (8 at most): the room it waits for grows */
 static float g_load, g_lavg;                /* the last render's share of its time, and its recent average */
 static float g_lprev;                       /* the render's before it */
 static uint32_t g_since_on = 0xffffffu;     /* samples since the last note started (its set-up and attack cost more for a while) */
 static uint32_t g_calm;                     /* samples rendered under 60 % since the last cut */
+static uint32_t g_over;                     /* samples of a lasting overload, notes starting or not (the sequencer, the arpeggiator) */
 static unsigned v_age;
 static float v_lastf;
 static tape_t TP;
@@ -100,7 +102,7 @@ static void synth_hard_reset_do(void)       /* a new sound: everything starts cl
     nheld = 0; v_lastf = 0.0f;
     g_vlim = NV; g_grmax = GRN; g_lavg = 0.0f; g_calm = 0;   /* a new sound starts with every voice (and grain) allowed: the limit was the last sound's */
     g_dos_off = 0; g_osc_cap = 8; g_uni_cap = NU; g_backoff = 0; g_settle = 0;
-    g_clip_cap = 4; g_disp_cap = DPN; g_fx_off = 0;
+    g_clip_cap = 4; g_disp_cap = DPN; g_fx_off = 0; g_eco_g = 0;
 }
 
 static FMX_HOT2 void held_remove(int note)
@@ -123,6 +125,7 @@ static int core_pick(int skip)
 }
 static FMX_HOT2 void synth_note_on_r(int note, float vel, int accent, int slide)
 {
+    if (!g_vlim) return;                          /* (the guard's last step: no voice at all for now, see synth_render) */
 #ifdef FMX_BENCH
     bn_notes++;
 #endif
@@ -509,7 +512,9 @@ static int guard_relieve(int on)
 }
 static __attribute__((noinline)) void guard_restore(void)                     /* the other way: the voices first, then what was made cheaper, last taken first */
 {
-    if (g_fx_off) g_fx_off = 0;
+    if (!g_vlim) g_vlim = 1;
+    else if (g_eco_g) g_eco_g = 0;
+    else if (g_fx_off) g_fx_off = 0;
     else if (g_vlim < NV) {
         g_vlim++;
         /* a key still held whose voice was cut gets it back, if a voice's cost fits in the room there is now (test 8: three keys
@@ -574,18 +579,27 @@ static FMX_HOT void synth_render(int32_t *out, int frames)
          * coefficients) or a note starting is one slow render: test 6 bypassed every effect on it, with no note playing */
         int lasting = g_lavg > 0.85f && g_load > 0.9f && g_lprev > 0.9f;
         g_calm = 0;
+        g_over += (uint32_t)frames;                 /* (until there is room again: its own reset of the average does not end it) */
         if (g_settle <= 0 || g_load > 1.8f) {
             g_lavg = 0.75f; g_settle = 1764;
             if (g_backoff < 3) g_backoff++;          /* (each time, the room has to last a little longer before anything comes back) */
             /* Only cheaper in the 100 ms after a note starts: its set-up is a passing cost, and test 6 cut a voice or
              * bypassed the effects on it (a reverb that came in a second after each note). A load that lasts past it is real. */
-            if (!FMX_FAR(guard_relieve)(on) && lasting && g_since_on > 4410u) {
+            /* (but notes that start all the time, a sequence or an arpeggio of 1/16 and quicker, would keep it from ever
+             * acting: test 23 froze, then reset. An overload that has lasted 300 ms is real, whatever starts) */
+            if (!FMX_FAR(guard_relieve)(on) && lasting && (g_since_on > 4410u || g_over > 13230u)) {
                 if (on > 1) { g_vlim = on - 1; guard_cut(); }
-                else g_fx_off = 1;
+                else if (!g_fx_off) g_fx_off = 1;
+                else if (!g_eco_g && !g_eco_req) g_eco_g = 1;
+                else if (on) {                      /* one voice alone, cheaper in every way, is still more than the processor: */
+                    for (k = 0; k < NV; k++) if (VS[k].stage) { VS[k].xf += VS[k].last; VS[k].last = 0.0f; VS[k].stage = 0; }
+                    g_vlim = 0;                     /* silence (its 2 ms fade) and no new note until there is room, rather than a
+                                                     * hang the watchdog ends with a reset (test 23: a sequence at 1/16 on it) */
+                }
             }
         }
     } else if (g_lavg < 0.72f) {                    /* room again: a step back every quarter second (a little longer after overloads) */
-        g_calm += (uint32_t)frames;
+        g_calm += (uint32_t)frames; g_over = 0;
         if (g_calm > 11025u * (1u + (uint32_t)g_backoff)) {
             FMX_FAR(guard_restore)(); g_calm = 0;
             if (g_vlim == NV && !g_fx_off && g_backoff > 0) g_backoff--;   /* (and the overloads are forgotten, a step at a time) */
@@ -627,7 +641,7 @@ static FMX_HOT void synth_render_(int32_t *out, int frames)
 #ifdef FMX_BENCH
         bn_s[0] = 1; bm_mark(0, -1); bm_mark(0, BM_OH); bn_s[0] = 0;   /* (a mark's own time, once a block) */
 #endif
-        q_stale = 3; g_lfoblk++; g_eco = g_eco_req;   /* (ECO: the UI's setting, the same for both cores all the block) */                    /* the routed patch copies and the LFOs' point order: anew once a block */
+        q_stale = 3; g_lfoblk++; g_eco = g_eco_req | g_eco_g;   /* (ECO: the UI's setting, or the guard's, the same for both cores all the block) */                    /* the routed patch copies and the LFOs' point order: anew once a block */
         mx_prepare(&P);                             /* the matrix list and AGE's depths, before either core needs them */
         lfo_shape_c(&P.lfo[0], 0.0f); lfo_shape_c(&P.lfo[1], 0.0f);   /* (the point order, filled here, only read by the voices) */
         if (FGT0(P.age)) for (i = 0; i < n; i++) {
