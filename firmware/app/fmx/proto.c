@@ -394,8 +394,9 @@ static FMX_HOT void emit_crossings(bl_t *b, int wf, float pw, float q0, float q1
  * cross none, and the call was then for nothing) */
 static inline __attribute__((always_inline)) int has_cross(int wf, float pw, float q0, float q1)
 {
-    if (wf == W_SAW) return (int)ffl(q0) != (int)ffl(q1);
-    if (wf == W_PULSE) return (int)ffl(q0) != (int)ffl(q1) || (int)ffl(q0 - pw) != (int)ffl(q1 - pw);
+    /* (test26b: the whole numbers compared as floats, the same answer: a conversion to int is some 15 cycles on the FM-1) */
+    if (wf == W_SAW) return ffl(q0) != ffl(q1);
+    if (wf == W_PULSE) return ffl(q0) != ffl(q1) || ffl(q0 - pw) != ffl(q1 - pw);
     return 0;
 }
 #define EMIT_CROSSINGS(b, wf, pw, q0, q1, t0, t1) do { if (UNLIKELY(has_cross(wf, pw, q0, q1))) emit_crossings(b, wf, pw, q0, q1, t0, t1); } while (0)
@@ -2051,7 +2052,8 @@ static float filt_comb(voice_t *v, const patch_t *P, float x) { filt_p q; filt_f
 /* The routed copy of the patch: copied whole once a render block (q_stale), and afterwards only the fields the routes
  * change are reset from the patch before each voice's sample: a 1.4 KB copy per voice and sample was half the FM-1's time. */
 static patch_t Qs[2];                                 /* one a core */
-static int q_stale = 3;                               /* a bit a core */
+static int q_stale = 3;
+static const void *q_own[2];                          /* the voice whose routes the core's copy holds (MOD CR) */                               /* a bit a core */
 /* g_chx: what the voices read of the chaos oscillator this sample, one a core (the two cores run their voices on the same
  * samples at the same time, from values worked out for the whole block beforehand; on one core chaos_step sets [0]) */
 /* The matrix's slots in use, listed once a render block (with q_stale): the voices walk only these, with the
@@ -2224,7 +2226,12 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
     }
     BM(core, BM_MX);
     routed = FNZ(cut) || FNZ(pit2) || FNZ(fmx) || FGT0(CE.wave) || mxon;
-    if (routed) {                                     /* every route lands in a per-voice copy of the patch */
+    /* MOD CR (test26b): between the steps the routed copy this voice made at its last sample is still there when no other voice
+     * on this core has made its own since (one voice a core: two notes on two cores), and the patch is the same: it is used as
+     * it is, so what the routes reach moves in steps of ECR samples (the filters and the tunings read it every 16 anyway) */
+    if (routed && MCTL && !ctl && q_own[core] == v && !(q_stale >> core & 1) && q_src[core] == P0) { P = &Q; routed = 0; }
+    if (routed) {
+        q_own[core] = v;                                     /* every route lands in a per-voice copy of the patch */
         {   int qm = 0;
             float ec = e2z(cut);
             if (gran) { if (FGT0(CE.wave) || mxon) qm = QG_G; }
