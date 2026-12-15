@@ -161,22 +161,23 @@ static int user_load(int u, char *name)    /* onto INIT (the caller has set it) 
 }
 
 /* ---- the device's settings */
-typedef struct { uint8_t magic, ch, prg, pcc, eco, click, clvl; } prefs_t;   /* ch 0 omni, 1..16; prg: program change on; pcc 0 off, 1..127; eco: ECO (proto.c); the metronome (fmx_seq.c) */
-static prefs_t PR = {0xF1, 0, 1, 0, 0, MT_REC, 50};
-static int pr_ch, pr_prg = 1, pr_pcc, pr_eco;   /* (as ints, for the controls) */
+typedef struct { uint8_t magic, ch, prg, pcc, eco, click, clvl, mcr; } prefs_t;   /* ch 0 omni, 1..16; prg: program change on; pcc 0 off, 1..127; eco: ECO (proto.c); the metronome (fmx_seq.c) */
+static prefs_t PR = {0xF1, 0, 1, 0, 0, MT_REC, 50, 1};
+static int pr_ch, pr_prg = 1, pr_pcc, pr_eco, pr_mcr = 1;   /* (as ints, for the controls) */
 static uint32_t prefs_due;                 /* a setting changed: saved a moment later (the flash is not written at every detent) */
 static void prefs_load(void)
 {
     prefs_t t;
     int n = plat_prefs_load(&t, sizeof t);
-    if (n >= 4 && t.magic == 0xF1) { if (n < 5) t.eco = 0; if (n < 7) { t.click = MT_REC; t.clvl = 50; } PR = t; }   /* (before test 9 no ECO: off; before test 21 no metronome) */
+    if (n >= 4 && t.magic == 0xF1) { if (n < 5) t.eco = 0; if (n < 7) { t.click = MT_REC; t.clvl = 50; } if (n < 8) t.mcr = 1; PR = t; }   /* (before test 26 no LIGHT MOD: on) */   /* (before test 9 no ECO: off; before test 21 no metronome) */
     pr_ch = PR.ch; pr_prg = PR.prg; pr_pcc = PR.pcc; pr_eco = PR.eco != 0;
     mt_mode = PR.click < MT_N ? PR.click : MT_REC; mt_lvl = PR.clvl <= 100 ? PR.clvl : 50;
-    g_eco_req = pr_eco;
+    pr_mcr = PR.mcr != 0;
+    g_eco_req = pr_eco; g_mcr = pr_mcr;
 }
 static void prefs_save(void)
 {
     PR.magic = 0xF1; PR.ch = (uint8_t)pr_ch; PR.prg = (uint8_t)pr_prg; PR.pcc = (uint8_t)pr_pcc; PR.eco = (uint8_t)(pr_eco != 0);
-    PR.click = (uint8_t)mt_mode; PR.clvl = (uint8_t)mt_lvl;
+    PR.click = (uint8_t)mt_mode; PR.clvl = (uint8_t)mt_lvl; PR.mcr = (uint8_t)(pr_mcr != 0);
     plat_prefs_save(&PR, sizeof PR);
 }

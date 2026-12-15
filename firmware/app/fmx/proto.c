@@ -486,7 +486,16 @@ static int g_fx_off;                               /* the last resort: the two e
  * the sound as it always was. */
 static int g_eco, g_eco_req;                       /* (the UI sets g_eco_req; each render block takes it, both cores alike) */
 #define ECR 4
-#define LFOM ((float)(g_eco ? ECR : 1))
+/* test26, MOD CR: the modulations (ENV2, the LFOs, the matrix; ENV1, the amplifier, stays at every sample) every ECR samples for every sound, not only in ECO,
+ * and the matrix's sums and the amplifier's gain on a straight line from one step to the next (ECO held them: a staircase).
+ * A quarter of the modulations' cost, for a lag of ECR samples (0.09 ms). 0: every sample, as before test26 (bit for bit). */
+#ifndef FMX_MCR_DEF
+#define FMX_MCR_DEF 1
+#endif
+static int g_mcr = FMX_MCR_DEF;
+#define MCTL (g_eco | g_mcr)
+static const float MCR_RCP[ECR] = {1.0f, 0.5f, 1.0f / 3.0f, 0.25f};   /* 1 / the samples to the next step, this one included */
+#define LFOM ((float)(MCTL ? ECR : 1))
 /* an LFO under LSLOW Hz (40) a route reads: its shape worked out every LSTEP (8) samples and a straight line between (an LFO
  * step costs some 500 cycles on the FM-1); the line strays from the shape by less than 1/1000 of its depth below 40 Hz */
 #define LSTEP 8.0f
@@ -1229,6 +1238,7 @@ typedef struct {
     float accs;                                 /* the accent as the amplifier sees it, slewed over 2 ms (a jump clicked) */
     float last, xf;                             /* the last output, and what is left of a stolen note's last value (a 2 ms fade, no step) */
     float t1, t2, ampg, e1h, e1d;               /* ECO: the modulations' times and gain held, the amplifier's envelope and its ramp */
+    float mi[NMD], ai;                          /* MOD CR: the matrix's sums (as mlast, fractions) and the gain on their ramp */
     int mcr;                                    /* ECO: samples to the next modulation step */
 } voice_t;
 
@@ -1537,7 +1547,7 @@ static FMX_HOT2 float flt_303(filt_t *f, const filt_p *p, float acc, float x)
     S = (1.0f - G) * (G2 * G * f->s[0] + G2 * f->s[1] + G * f->s[2] + f->s[3]);
     u = (x - k * (S - f->lps)) / (1.0f + k * G4);     /* the loop solved with no delay, the low-pass of the
                                                          feedback high-pass one sample old */
-    u = tanhf(p->drive * u) / p->drive;             /* a soft clip into the ladder, unity for small signals */
+    u = tanh_a(p->drive * u) / p->drive;            /* a soft clip into the ladder, unity for small signals (test26: inline, a call fewer) */
     y1 = G * u + (1.0f - G) * f->s[0];
     y2 = G * y1 + (1.0f - G) * f->s[1];
     y3 = G * y2 + (1.0f - G) * f->s[2];
@@ -1558,7 +1568,7 @@ static inline __attribute__((always_inline)) float svf_sat(float x) { return 1.5
 
 /* a stage's three coefficients for g and k, worked out with the others (test19: the stage did it every sample, a division) */
 static FMX_HOT2 __attribute__((noinline)) void svf_k(float *a, float g, float k) { a[0] = 1.0f / (1.0f + g * (g + k)); a[1] = g * a[0]; a[2] = g * a[1]; }
-static FMX_HOT float svf_stage(float *st, int mode, const float *a, float k, float x)
+static inline __attribute__((always_inline)) float svf_stage(float *st, int mode, const float *a, float k, float x)   /* (test26: inline: a call a stage was 18 cycles on the FM-1) */
 {
     float a1 = a[0], a2 = a[1], a3 = a[2];
     float v3 = x - st[1], v1 = a1 * st[0] + a2 * v3, v2 = st[1] + a2 * st[0] + a3 * v3;
@@ -1626,12 +1636,31 @@ static FMX_HOT2 void notch_coef(float *gl, float *gh, float fc, float width)
     *gl = tanf(PI_F * (fc / R < 10.0f ? 10.0f : fc / R > 18000.0f ? 18000.0f : fc / R) / FS);
     *gh = tanf(PI_F * (fc * R < 10.0f ? 10.0f : fc * R > 18000.0f ? 18000.0f : fc * R) / FS);
 }
+/* (test26: svf_stage's low-pass and high-pass written out here, the same sums in the same order: the FM-1 measured a call
+ * at 18 cycles and a turn of a loop at 7, and the double notch at 24 dB made eight of each a sample) */
+static inline __attribute__((always_inline)) float svf_lp_i(float *st, float a1, float a2, float a3, float x)
+{
+    float v3 = x - st[1], v1 = a1 * st[0] + a2 * v3, v2 = st[1] + a2 * st[0] + a3 * v3;
+    st[0] = svf_sat(2.0f * v1 - st[0]);
+    st[1] = 2.0f * v2 - st[1];
+    return v2;
+}
+static inline __attribute__((always_inline)) float svf_hp_i(float *st, float a1, float a2, float a3, float k, float x)
+{
+    float v3 = x - st[1], v1 = a1 * st[0] + a2 * v3, v2 = st[1] + a2 * st[0] + a3 * v3;
+    st[0] = svf_sat(2.0f * v1 - st[0]);
+    st[1] = 2.0f * v2 - st[1];
+    return x - k * v1 - v2;
+}
 static FMX_HOT2 float notch_band(float st[][2], const float *al, const float *ah, float kk, int n, float x)
 {   /* al, ah: the low-pass's and the high-pass's svf_k */
-    float yl = x, yh = x;
-    int i;
-    for (i = 0; i < n; i++) yl = svf_stage(st[i], FM_LP, al, kk, yl);
-    for (i = 0; i < n; i++) yh = svf_stage(st[2 + i], FM_HP, ah, kk, yh);
+    float yl, yh, l1 = al[0], l2 = al[1], l3 = al[2], h1 = ah[0], h2 = ah[1], h3 = ah[2];
+    yl = svf_lp_i(st[0], l1, l2, l3, x);
+    yh = svf_hp_i(st[2], h1, h2, h3, kk, x);
+    if (n > 1) {
+        yl = svf_lp_i(st[1], l1, l2, l3, yl);
+        yh = svf_hp_i(st[3], h1, h2, h3, kk, yh);
+    }
     return yl + yh;
 }
 
@@ -1666,7 +1695,7 @@ static FMX_HOT2 __attribute__((noinline)) void svf_coef(filt_t *f, const filt_p 
         svf_k(&c[7], f->cg, f->ck);
     } else { svf_k(&c[0], f->cg, 1.2f); svf_k(&c[3], f->cg, f->ck); }
 }
-static FMX_HOT float flt_svf(filt_t *f, const filt_p *p, float x)
+static FMX_HOT2 float flt_svf(filt_t *f, const filt_p *p, float x)   /* (test26: in the pool, with its stages inline: the fast RAM is full) */
 {
     float k, y;
     if (--f->cr < 0 || f->cm != p->mode) {           /* the coefficients, at the control rate (and at once for a new mode) */
@@ -2107,7 +2136,7 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
     const patch_t *P = P0;
     float lv[2], cut = 0.0f, pit = 0.0f, pit2 = 0.0f, fmx = 0.0f, ampg = 1.0f, fsave = v->f;
     float *md = g_mdc[core], t1 = 1.0f, t2 = 1.0f, smod = 0.0f;
-    int k, j, routed, mxon = 0, gran = P0->engine == ENG_GRAN && P0->gsmp, ctl = 1;
+    int k, j, routed, mxon = 0, gran = P0->engine == ENG_GRAN && P0->gsmp, ctl = 1, snap = 0;
     const float *ml = v->mlast;
     chaos_eff_t CE;
     if (gran != v->eng) {                             /* the engine changed under the note: its state is the other engine's; the note ends (2 ms fade) */
@@ -2118,25 +2147,32 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
     BM_START(core);
     if (mx_stale || P0 != mx_src) mx_prepare(P0);
     mxon = mx_on; CE = g_ce;
-    if (g_eco) { if (--v->mcr < 0) v->mcr = ECR - 1; else ctl = 0; }   /* ECO: the modulations on one sample in ECR */
+    if (MCTL) { if (--v->mcr < 0) v->mcr = ECR - 1; else ctl = 0; }   /* ECO, MOD CR: the modulations on one sample in ECR */
     if (mxon) {
-        if (v->mxg != g_mxgen) { for (k = 0; k < NMD; k++) if (!mx_used[k]) v->mlast[k] = 0.0f; v->mxg = g_mxgen; ctl = 1; }
+        if (v->mxg != g_mxgen) {
+            snap = !v->mxg;                           /* (a note's first sample: MOD CR's ramp starts where the sums are) */
+            for (k = 0; k < NMD; k++) if (!mx_used[k]) v->mlast[k] = v->mi[k] = 0.0f;
+            v->mxg = g_mxgen;
+            if (snap) { ctl = 1; v->mcr = ECR - 1; }  /* (only then a step out of turn: the list is made anew every block, and a step at each
+                                                       * block's start made ECO's envelopes and LFOs run 1/16 fast, test26) */
+        }
         if (ctl) { v->t1 = e2z(4.0f * ml[MD_ENV1TIME]); v->t2 = e2z(4.0f * ml[MD_ENV2TIME]); }
         t1 = v->t1; t2 = v->t2; smod = ml[MD_SUS];
     }   /* the modulation's own settings: last sample's sums */
 
     BM(core, BM_MO);
     if (!ctl) {                                       /* ECO, between the steps: the matrix's sums as the last step left them */
-        if (mxon) {
-            for (j = 0; j < mx_dn; j++) md[mx_dl[j]] = MSPAN[mx_dl[j]] * v->mlast[mx_dl[j]];
-            ampg = v->ampg;
+        if (mxon) {                                   /* (MOD CR: on their ramp to the last step's) */
+            float r = MCR_RCP[v->mcr];
+            for (j = 0; j < mx_dn; j++) { int d = mx_dl[j]; v->mi[d] += r * (v->mlast[d] - v->mi[d]); md[d] = MSPAN[d] * v->mi[d]; }
+            ampg = v->ai += r * (v->ampg - v->ai);
             pit += md[MD_PITCH] + md[MD_PITCH1]; pit2 += md[MD_PITCH2] - md[MD_PITCH1];
             cut += md[MD_CUT]; fmx += md[MD_FM];
         }
         pit += CE.pitch * 0.01f * X->cx;
     } else {
         float chs = CE.sus * 0.70710678f * (X->cx + X->cz) + smod;   /* AGE and the matrix on both sustains */
-        float es = g_eco ? 1.0f / ECR : 1.0f;         /* (ECO: a step is ECR samples' worth) */
+        float es = MCTL ? 1.0f / ECR : 1.0f;          /* (ECO, MOD CR: a step is ECR samples' worth) */
         if (mx_e2) e2 = env_step(&v->e2, P0->a2 * t2 * es, P0->d2 * t2 * es, P0->s2 + chs, P0->r2 * t2 * es, P0->ca2, P0->cd2, P0->cr2, P0->loop2, 0);
         else if (--v->e2k < 0) {                      /* no route reads ENV2: a step for 16 (only so it is about where it should be when one does) */
             es *= 1.0f / 16.0f; v->e2k = 15;
@@ -2176,9 +2212,14 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
                 } else { md[e->d] += e->as * sv; v->mlast[e->d] += e->a * sv; }
             }
             if (mx_fx) for (j = 0; j < NFXD; j++) v->fxm[j] = md[MD_F1A + j];
+            if (MCTL) {                               /* MOD CR: a quarter of the way from the last step's sums to these (all of it on a note's first) */
+                float r = snap ? 1.0f : MCR_RCP[v->mcr];
+                for (j = 0; j < mx_dn; j++) { int d = mx_dl[j]; v->mi[d] += r * (v->mlast[d] - v->mi[d]); md[d] = MSPAN[d] * v->mi[d]; }
+                v->ampg = ampg; ampg = v->ai += r * (ampg - v->ai);
+            }
             pit += md[MD_PITCH] + md[MD_PITCH1]; pit2 += md[MD_PITCH2] - md[MD_PITCH1];
             cut += md[MD_CUT]; fmx += md[MD_FM];
-            v->ampg = ampg;
+            if (!MCTL) v->ampg = ampg;
         }
     }
     BM(core, BM_MX);

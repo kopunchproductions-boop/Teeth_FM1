@@ -1628,7 +1628,9 @@ static void build_ccmap_page(void)
     par_t *e = pI("ENTRY", 0, 0, 1, NMAP, U_PLAIN), *c = pI("CC", 0, 0, -1, 127, U_PLAIN);
     e->getf = map_entry_getf; e->setf = map_entry_setf; e->text = map_entry_text; e->uionly = 1;
     c->getf = map_cc_getf; c->setf = map_cc_setf; c->text = map_cc_text; c->uionly = 1; c->bi = 0;
-    addp("CC MAP", G_GLO, SY_CCMAP, EN_BOTH, e, c, 0, 0);
+    {   par_t *m = pB("LIGHT MOD", &pr_mcr); m->uionly = 2;   /* test26: the modulations every 4 samples, on a ramp (proto.c: g_mcr), kept with the settings */
+        addp("CC MAP", G_GLO, SY_CCMAP, EN_BOTH, e, c, m, 0);
+    }
 }
 
 /* ================================================================== pages in two rows
@@ -1946,7 +1948,7 @@ static void ui_encoders(void)
             const page_t *was_lo = lower();
             par_turn(p, d);
             if (!p->uionly && !ui_edited) { ui_edited = 1; gui_dirty(0, 0, GUI_W, HDR_DIRTY); }
-            if (p->uionly == 2) { prefs_due = plat_ms() + 1500u; g_eco_req = pr_eco; }
+            if (p->uionly == 2) { prefs_due = plat_ms() + 1500u; g_eco_req = pr_eco; g_mcr = pr_mcr; }
             if (p->getf == map_cc_getf) ui_dirty_page = 1;
             if (cw_hide[c]) {                         /* a drawn control: its value in the header for a moment */
                 char b[16];
