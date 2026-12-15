@@ -49,7 +49,7 @@ static float v_lastf;
 static tape_t TP;
 static gsample_t SMPS[FMX_NSMP];                     /* the granular samples: 16-bit tables in the firmware (fmx_samples.h) */
 #define smp_voice SMPS[0]
-#define smp_pad SMPS[FMX_NSMP > 1 ? 1 : 0]
+#define smp_pad SMPS[FMX_NSMP > 1 ? 1 : 0]                  /* (test27: the PAD sample is gone; GRAN DRONE takes the second, PIANO) */
 static int smp_index(const gsample_t *g) { int k = (int)(g - SMPS); return k >= 0 && k < FMX_NSMP ? k : 0; }
 static int held[32], nheld;                 /* the notes held, oldest first (MONO goes back to them; POLY gives them a voice again) */
 static float heldv[32];                     /* (their velocities) */
