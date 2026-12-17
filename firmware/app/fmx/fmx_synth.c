@@ -29,6 +29,8 @@ static int bn_cd[3];
 static patch_t P;                           /* the sound being played */
 static chain_p C;                           /* the effects chain */
 static chain_t *CH;
+static int pf_key = -1;                              /* POST FX: the filter's type, mode and slot it was set up for (pf_mod) */
+static unsigned pf_age;                              /* (the newest note it followed) */
 static voice_t VS[NV];
 /* THE GUARD: the render may not take the whole processor, or the screen and the watchdog wait (the FM-1 then hangs,
  * then restarts). Each render is timed; when its recent average passes 88 % (or one render 98 %) and more than one voice
@@ -94,6 +96,7 @@ static void synth_hard_reset_do(void)       /* a new sound: everything starts cl
     for (k = 0; k < 2; k++) { fxslot_t *s = &CH->fx[k]; free(s->ch); free(s->dl); free(s->rv); free(s->dp[0]); free(s->dp[1]); free(s->ot); }
 #endif
     memset(CH, 0, sizeof *CH);
+    pf_key = -1; PF_on = 0;
 #ifdef FMX_ARENA
     fmx_heap_release();                                /* (every effect's state is free: the arena whole again, see fmx_libc.c) */
 #endif
@@ -421,16 +424,45 @@ static FMX_HOT2 void fx_mod(void)
     Cm.eq.hg = clampf(Cm.eq.hg + 18.0f * f[MD_EQHI - MD_F1A], -18.0f, 18.0f);
     Cm.clip.drive = clampf(Cm.clip.drive + 24.0f * f[MD_CLIPDRV - MD_F1A], 0.0f, 24.0f);
 }
+/* POST FX (test29): the moved filter's settings for this block. The type and mode are the patch's (no route changes them); the
+ * values the newest sounding voice's (its routes, its accent), or the patch's with none sounding; the cutoff on a straight
+ * line from where the last block left it. A new newest note starts the filter's own envelope again; another type, mode or
+ * slot starts the filter clean. */
+static FMX_HOT2 void pf_mod(int n)
+{
+    int k, nv = -1, key, gran = P.engine == ENG_GRAN && P.gsmp;
+    unsigned newest = 0;
+    filt_p q;
+    if (!P.fpost) { PF_on = 0; pf_key = -1; return; }
+    if (gran) q = P.fpost == FP_F1 ? P.gr.gf1 : P.gr.gf2;
+    else if (P.fpost == FP_F1) filt_from_patch(&q, &P);
+    else q = P.f2;
+    for (k = 0; k < NV; k++) if (VS[k].stage && VS[k].age >= newest) { newest = VS[k].age; nv = k; }
+    if (nv >= 0 && VS[nv].eng == gran && VS[nv].pf.type == q.type) q = VS[nv].pf;
+    PF_acc = nv >= 0 ? VS[nv].pfacc : 0.0f;
+    key = q.type | q.mode << 4 | (q.type == F_COMB ? q.cmode : 0) << 8 | P.fpost << 12 | gran << 14;
+    if (key != pf_key) {
+        memset(CH->pf, 0, sizeof CH->pf); CH->pf[0].fenv = CH->pf[1].fenv = 1.0f;
+        PF_p = q; PF_dc = 0.0f; pf_key = key; pf_age = newest;
+    } else {
+        float c0 = PF_p.cut;
+        if (nv >= 0 && newest != pf_age) { pf_age = newest; CH->pf[0].fenv = CH->pf[1].fenv = 1.0f; }
+        PF_p = q; PF_p.cut = c0; PF_dc = (q.cut - c0) / (float)(n > 0 ? n : 1);
+    }
+    PF_out = powf(10.0f, C.master / 20.0f); PF_in = 1.0f / PF_out;   /* (the chain hears the voices MASTER dB down: the filter, as they did) */
+    PF_on = q.type != F_OFF;
+}
 static FMX_HOT void fx_run(void)                    /* the effects on the voices of FXD samples ago */
 {
     int i, n = vblk_n, r = (fx_w - FXD) & 127;
     float pk = 0.0f;
     fx_mod();
+    pf_mod(n);
     FMX_FAR(chain_flush)(CH);                                /* (the denormals: see fl_n) */
     for (i = 0; i < n; i++) { float *x = &fx_in[(r + i) & 127]; if (fabsf(*x) < 1e-15f) *x = 0.0f; }   /* (a voice's or the tape's last whisper: silence) */
     /* nothing in the chain (no effect, no EQ, no clipper, none being taken away): the dry as it is, with no cost (test 8 bench:
      * the empty chain was 10 % of the second core) */
-    int dry = !Cm.eq_on && !Cm.clip_on && Cm.fx[0].type == FX_OFF && Cm.fx[1].type == FX_OFF && CH->fx[0].type == FX_OFF && CH->fx[1].type == FX_OFF;
+    int dry = !Cm.eq_on && !Cm.clip_on && Cm.fx[0].type == FX_OFF && Cm.fx[1].type == FX_OFF && CH->fx[0].type == FX_OFF && CH->fx[1].type == FX_OFF && !PF_on;
     for (i = 0; i < n; i++) {
         float l, r2, x = fx_in[(r + i) & 127];
         BN_S(2, i);

@@ -474,6 +474,7 @@ static void route_seti(const par_t *p, int k)
 }
 static const char *const N_FPOS[3] = {"DRIVE PRE", "DRIVE MID", "DRIVE POST"};
 static const char *const N_FORD[2] = {"F1 > F2", "F2 > F1"};
+static const char *const N_FPOST[3] = {"OFF", "FILTER 1", "FILTER 2"};   /* POST FX (test29): the filter that runs after the effects */
 static void filter_home(int gran)
 {
     par_t *t1 = pE("FILTER 1", 0, gran ? N_GFT : N_FT, gran ? GFT_N : FT_N, 0), *t2 = pE("FILTER 2", 0, gran ? N_GFT : N_FT, gran ? GFT_N : FT_N, 0);
@@ -485,7 +486,7 @@ static void filter_home(int gran)
     addp(gran ? "G FILTERS" : "FILTERS", G_FILT, gran ? SY_GROUTE : SY_FROUTE, gran ? EN_GRAN : EN_SUB, t1, t2,
          pE("DRIVE", gran ? &P.gr.gdist : &P.dist, N_DIST, 9, 0), 0);
     b = addp(gran ? "G ROUTING" : "ROUTING", G_FILT, gran ? SY_GROUTE : SY_FROUTE, gran ? EN_GRAN : EN_SUB, pos, rt,
-             pE("ORDER", gran ? &P.gr.ginv : &P.finv, N_FORD, 2, 0), 0);
+             pE("ORDER", gran ? &P.gr.ginv : &P.finv, N_FORD, 2, 0), pE("POST FX", &P.fpost, N_FPOST, 3, 0));
     b->drawn = 1;
 }
 
@@ -929,9 +930,13 @@ static void sym_routing(int x, int y, int w, int h, int a)
 {
     float yc = (float)y + (float)h * 0.5f, xl = (float)x + 8, xr = (float)(x + w) - 8;
     int par = a & 1, f2off = (a & 2) != 0, dp = (a >> 2) & 3, f1off = (a & 16) != 0, doff = (a & 32) != 0, inv = (a & 64) != 0;
+    int post = (a >> 7) & 3;                         /* POST FX: the slot that runs after the effects, dim here, named below */
     const char *fa = inv ? "F2" : "F1", *fb = inv ? "F1" : "F2";
-    int da = inv ? f2off : f1off, db = inv ? f1off : f2off;
+    int da, db;
+    if (post == 1) f1off = 1; else if (post == 2) f2off = 1;
+    da = inv ? f2off : f1off; db = inv ? f1off : f2off;
     if (!gfx_clip_hits(x, y, w, h)) return;
+    if (post) gfx_text((int)xl - 4, (int)yc + 26, gui_font_label, post == 1 ? "F1 AFTER THE EFFECTS" : "F2 AFTER THE EFFECTS", GUI_INK);
     gfx_text((int)xl - 4, (int)yc - 16, gui_font_label, "IN", GUI_INK_DIM);
     gfx_text((int)xr - 16, (int)yc - 16, gui_font_label, "OUT", GUI_INK_DIM);
     if (!par) {
@@ -963,7 +968,7 @@ static int route_code(int gran)
     int dp = gran ? P.gr.gdistpos : P.distpos, par = (gran ? P.gr.groute : P.route) == RT_PARALLEL;
     int pos = dp == DP_PRE ? 0 : dp == DP_MID ? (par ? 0 : 1) : 2;   /* (in parallel there is no between: MID plays as PRE) */
     int f1 = gran ? P.gr.gf1.type : P.ftype, f2 = gran ? P.gr.gf2.type : P.f2.type, d = gran ? P.gr.gdist : P.dist, inv = gran ? P.gr.ginv : P.finv;
-    return par | (f2 == F_OFF) << 1 | pos << 2 | (f1 == F_OFF) << 4 | (d == D_OFF) << 5 | (inv != 0) << 6;
+    return par | (f2 == F_OFF) << 1 | pos << 2 | (f1 == F_OFF) << 4 | (d == D_OFF) << 5 | (inv != 0) << 6 | (P.fpost & 3) << 7;
 }
 /* the effects chain: the four modules in their order; in PARALLEL the two FX stacked where the first one stands */
 static void sym_fx(int x, int y, int w, int h, int a)
@@ -2005,6 +2010,13 @@ static void bench_setup(int k)
         preset_load(0); P.uni = 5; P.detune = 25.0f; P.osc_os = k == 23 ? 8 : k == 24 ? 4 : 2; P.xm12 = 0.6f; P.xm21 = 0.6f; P.fm = 2.0f; P.lvl2 = 1.0f; P.noise = 0.5f;
         P.ftype = F_SVF; P.fmode = FM_SCREAM; P.f2.type = F_SVF; P.f2.mode = FM_DNOTCH; P.route = RT_SERIAL;
         P.dist = D_CHEB; P.drive = 20.0f; P.oversample = 1; P.distpos = DP_MID; break;
+    case 32: case 33: case 34: case 35:                                                 /* test29, POST FX: INIT, LP 800 + 2 NOTCH in series, REVERB; 32/34 in the voices,
+                                                                                         * 33/35 filter 2 after the effects; 32/33 one note held (C3), 34/35 three (C3 E3 G3) */
+        preset_load(0); P.ftype = F_SVF; P.fmode = FM_LP; P.fcut = 800.0f; P.f2.type = F_SVF; P.f2.mode = FM_DNOTCH; P.route = RT_SERIAL;
+        C.fx[0].type = FX_REVERB; P.fpost = k == 33 || k == 35 ? FP_F2 : FP_OFF; P.s = 1.0f;
+        iq_push(IQ_ON, 48, 100, 0);
+        if (k >= 34) { iq_push(IQ_ON, 52, 100, 0); iq_push(IQ_ON, 55, 100, 0); }
+        bn_view = 1; break;
     case 26: preset_load(8); break;                                                     /* PWM CHORD */
     case 27: case 28:                                                                   /* INIT, unison 5, two filters (SCREAM + DNOTCH / NOTCH + BP), TUBE at 2X between them */
         preset_load(0); P.uni = 5; P.detune = 25.0f; P.ftype = F_SVF; P.fmode = k == 27 ? FM_SCREAM : FM_NOTCH; P.f2.type = F_SVF; P.f2.mode = k == 27 ? FM_DNOTCH : FM_BP;

@@ -363,6 +363,7 @@ static const fmx_field_t FMX_FIELDS[] = {
     {"age", (uint16_t)__builtin_offsetof(patch_t, age), 0, 0},
     {"ch_mode", (uint16_t)__builtin_offsetof(patch_t, ch_mode), 0, 1},
     {"ch_slope", (uint16_t)__builtin_offsetof(patch_t, ch_slope), 0, 0},
+    {"fpost", (uint16_t)__builtin_offsetof(patch_t, fpost), 0, 1},
     {"fx.fx0.type", (uint16_t)__builtin_offsetof(chain_p, fx[0].type), 1, 1},
     {"fx.fx0.ch.rate", (uint16_t)__builtin_offsetof(chain_p, fx[0].ch.rate), 1, 0},
     {"fx.fx0.ch.depth", (uint16_t)__builtin_offsetof(chain_p, fx[0].ch.depth), 1, 0},
@@ -481,4 +482,4 @@ static const fmx_field_t FMX_FIELDS[] = {
     {"fx.clip.truepeak", (uint16_t)__builtin_offsetof(chain_p, clip.truepeak), 1, 1},
     {"fx.master", (uint16_t)__builtin_offsetof(chain_p, master), 1, 0},
 };
-#define FMX_NFIELDS 478
+#define FMX_NFIELDS 479

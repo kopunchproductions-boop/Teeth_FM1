@@ -35,3 +35,16 @@ Segnalazioni da valutare (nessuna modifica fatta finora).
   a un blocco di latenza in più).
 - Da decidere in A/B: oscillatori senza oversampling o filtro di riduzione più corto; saturazione
   SVF più economica.
+
+## test29: POST FX (filtro dopo gli effetti)
+
+- ROUTING (sottrattivo e granulare), quarta manopola POST FX: OFF / FILTER 1 / FILTER 2. Il filtro scelto esce dalle
+  voci e gira una volta sola, stereo, dopo i due effetti (prima di EQ e clipper se vengono dopo).
+- Segue la nota più recente (parafonico): le sue modulazioni, il suo accento; il cutoff in rampa sul blocco; il suo
+  inviluppo riparte a ogni nuova nota. Senza note: le impostazioni della patch.
+- Livello: il filtro lavora al livello delle voci (compensato il MASTER), perché la saturazione dei filtri dipende dal
+  livello (senza compensazione lo stesso filtro suonava 3,6 dB più forte e diverso).
+- Costo misurato (emulatore 230 MHz, una nota, LP 800 + 2 NOTCH, REVERB): core 1 da 50% a 81% con 2 NOTCH dopo gli
+  effetti; il guard spegne gli effetti (FX OFF). Da misurare sul dispositivo con test29-misura-A/B. Con più note il costo
+  relativo scende (una voce risparmia il filtro).
+- Da fare: misura con 3-4 note (le note di setup partite insieme vengono tagliate dal guard: serve un altro metodo).

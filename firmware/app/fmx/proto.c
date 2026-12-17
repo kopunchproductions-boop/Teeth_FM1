@@ -266,7 +266,15 @@ typedef struct {
     int ch_mode; float ch_slope;                              /* its character, CH_FLOW or CH_STEPS, and SLOPE for the steps */
     float ch_rate, ch_chaos;                                  /* internal: the chaos's rate and CHAOS when AGE is 0, for its own tests only */
     float wfold;                                              /* the fold of the oscillator section, set by the chaos oscillator's waveform route */
+    int fpost;                                                /* test29, POST FX: the filter slot that runs after the effects (FP_F1, FP_F2; FP_OFF: none) */
 } patch_t;
+/* POST FX (test29): one of the two filters (the granular engine's too) leaves the voices and runs once, in stereo, after the
+ * two effects (chain_proc), on what every voice plays together. The voices pass that slot's input straight through and leave
+ * its settings, as their routes make them, in pf; the chain's copy follows the newest sounding voice's (as the matrix on the
+ * effects does, fx_mod), its cutoff on a straight line over the block, and its own cutoff envelope starts again with each new
+ * newest note: one filter played paraphonically. Off: the voices filter as always (bit for bit). */
+enum { FP_OFF, FP_F1, FP_F2 };
+static const filt_p FP_NONE = {F_OFF};                    /* the slot that went after the effects, as the voices see it */
 
 static void lfo_preset(lfo_p *l, int wave)
 {
@@ -1240,6 +1248,7 @@ typedef struct {
     float last, xf;                             /* the last output, and what is left of a stolen note's last value (a 2 ms fade, no step) */
     float t1, t2, ampg, e1h, e1d;               /* ECO: the modulations' times and gain held, the amplifier's envelope and its ramp */
     float mi[NMD], ai;                          /* MOD CR: the matrix's sums (as mlast, fractions) and the gain on their ramp */
+    filt_p pf; float pfacc;                     /* POST FX: the moved slot's settings as this voice's routes leave them, and its accent */
     int mcr;                                    /* ECO: samples to the next modulation step */
 } voice_t;
 
@@ -1846,8 +1855,8 @@ static FMX_HOT2 float gran_dist(gvoice_t *v, const gran_p *p, float x)
     D->dist = p->gdist; D->drive = p->gdrive; D->mix = p->gmix; D->dchar = p->gdchar; D->oversample = p->goversample;
     return dist_proc(D, &v->os, x);
 }
-static FMX_HOT2 float gran_filter(gvoice_t *v, const gran_p *p, float x)
-{   /* (the same places as the subtractive's: PRE before both filters, MID between them in series, POST after both;
+static FMX_HOT2 float gran_filter(gvoice_t *v, const gran_p *p, float x, int skip)
+{   /* skip: the slot gone after the effects (POST FX), passed straight through */   /* (the same places as the subtractive's: PRE before both filters, MID between them in series, POST after both;
      * GINV puts filter 2 first) */
     float A, B, ya;
     const filt_p *fa, *fb;
@@ -1858,6 +1867,7 @@ static FMX_HOT2 float gran_filter(gvoice_t *v, const gran_p *p, float x)
     A = (1.0f - p->gbal) * x; B = p->gbal * x;
     if (p->ginv) { float t = A; A = B; B = t; fa = &p->gf2; sa = &v->fl[1]; fb = &p->gf1; sb = &v->fl[0]; }
     else { fa = &p->gf1; sa = &v->fl[0]; fb = &p->gf2; sb = &v->fl[1]; }
+    if (UNLIKELY(skip)) { const filt_p *mv = skip == FP_F1 ? &p->gf1 : &p->gf2; if (fa == mv) fa = &FP_NONE; else fb = &FP_NONE; }
     ya = fa->type == F_SVF ? flt_svf(sa, fa, A) : fa->type == F_COMB ? flt_comb(sa, fa, A) : A;
     if (!par) {
         x = ya + B;
@@ -1975,7 +1985,7 @@ static float gvoice_proc(gvoice_t *v, const gsample_t *s, const gran_p *p)
     float out = gvoice_grains(v, s, p, v->gate || v->env > 1e-3f);   /* grains go on being born through the release, so it fades the sound */
     { float tgt = v->gate ? 1.0f : 0.0f, c = v->gate ? 1.0f / (p->att * FS + 1.0f) : 1.0f / (p->rel * FS + 1.0f);
       v->env += (tgt - v->env) * c * 3.0f; if (v->env > 1.0f) v->env = 1.0f; }
-    out = gran_filter(v, p, out);
+    out = gran_filter(v, p, out, 0);
     return out * v->env;
 }
 
@@ -2301,7 +2311,8 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
         g->core = core;
         g->ratio = g->ratio0 * (v->f / v->ft) * (FNZ(pit) ? exp2f(pit / 12.0f) : 1.0f);
         x = gvoice_grains(g, P->gsmp, &P->gr, v->e1.seg != ES_IDLE);
-        x = gran_filter(g, &P->gr, x);
+        if (UNLIKELY(P->fpost)) { v->pf = P->fpost == FP_F1 ? P->gr.gf1 : P->gr.gf2; v->pfacc = 0.0f; }
+        x = gran_filter(g, &P->gr, x, P->fpost);
         BM(core, BM_GR);
     } else {
         if (--v->ocr < 0) {                           /* the oscillators' tunings, at the control rate (osc 2's on a ramp) */
@@ -2345,6 +2356,12 @@ static FMX_HOT float voice_sample(voice_t *v, const patch_t *P0)
             }
             if (P->finv) { fa = &P->f2; sa = &v->fl[1]; ba = &B; fb = &f1; sb = &v->fl[0]; bb = &x; }
             else { fa = &f1; sa = &v->fl[0]; ba = &x; fb = &P->f2; sb = &v->fl[1]; bb = &B; }
+            if (UNLIKELY(P->fpost)) {                 /* POST FX: the slot after the effects passes its input through here */
+                const filt_p *mv = P->fpost == FP_F1 ? &f1 : &P->f2;
+                if (mv->type != F_OFF) v->pf = *mv; else v->pf.type = F_OFF;
+                v->pfacc = v->acc;
+                if (fa == mv) fa = &FP_NONE; else fb = &FP_NONE;
+            }
             if (!par) {
                 float y = filt_run(sa, fa, v->acc, *ba) + *bb;
                 if (P->dist != D_OFF && dp == DP_MID) { BM(core, BM_FIL); y = dist_proc(P, &v->os, y); BM(core, BM_DIS); }
@@ -5691,7 +5708,19 @@ typedef struct {
     int type;
     chorus_t *ch; delay_t *dl; reverb_t *rv; disperser_t *dp[2]; ott_t *ot;
 } fxslot_t;
-typedef struct { fxslot_t fx[2]; eq_t eq; clip_t clip; float lat[3][2][OTT_LA]; int li; bq_s ap[3][2][2]; } chain_t;
+typedef struct { fxslot_t fx[2]; eq_t eq; clip_t clip; float lat[3][2][OTT_LA]; int li; bq_s ap[3][2][2];
+                 filt_t pf[2]; } chain_t;      /* pf: POST FX's filter, left and right (test29) */
+/* POST FX's settings this block (fx_mod's pf_mod sets them; the cutoff on its ramp: PF_dc a sample), its accent, on or not */
+static filt_p PF_p;
+static float PF_acc, PF_dc, PF_in = 1.0f, PF_out = 1.0f;   /* PF_in, PF_out: back to the voices' level and down again (the filters
+                                                            * saturate: at MASTER's -12 dB the same filter rang otherwise, 3.6 dB louder) */
+static int PF_on;
+static FMX_HOT2 __attribute__((noinline)) void postf_run(chain_t *c, float *l, float *r)
+{
+    PF_p.cut += PF_dc;
+    *l = filt_run(&c->pf[0], &PF_p, PF_acc, *l * PF_in) * PF_out;
+    *r = filt_run(&c->pf[1], &PF_p, PF_acc, *r * PF_in) * PF_out;
+}
 #ifdef FMX_ARENA
 static const fxslot_t *g_fx_slot2;                   /* the synth's second slot (set with the chain): its state from the arena's top */
 #endif
@@ -5788,6 +5817,7 @@ static void chain_flush(chain_t *c)                /* (from the flash: FMX_FAR) 
     }
     fl_n(&c->eq.s[0][0].z1, 2 * 3 * 2);
     fl_n(&c->ap[0][0][0].z1, 3 * 2 * 2 * 2);
+    for (k = 0; k < 2; k++) { filt_t *f = &c->pf[k]; fl_n(f->s, 4); fl_n(&f->lps, 1); fl_n(&f->sv[0][0], 20); fl_n(&f->apx, 3); }
 }
 static inline FMX_HOT2 float lat_line(chain_t *c, int k, int ch, float x, int d)
 {   /* a delay of d samples (0..OTT_LA) on line k; the write index moves once per sample in chain_proc */
@@ -5800,7 +5830,7 @@ static inline FMX_HOT2 float lat_line(chain_t *c, int k, int ch, float x, int d)
 
 static FMX_HOT void chain_proc(chain_t *c, const chain_p *p, float inl, float inr, float *outl, float *outr)
 {
-    int i, done_fx = 0;
+    int i, done_fx = 0, nfx = 0;
     unsigned oc = CHAIN_ORD[(unsigned)p->order < 24u ? p->order : p->order < 0 ? 0 : 23];
     float l = inl, r = inr;
     BM_START(2);
@@ -5808,7 +5838,11 @@ static FMX_HOT void chain_proc(chain_t *c, const chain_p *p, float inl, float in
         int m = (int)(oc & 3u);
         if (m == MOD_EQ) { if (p->eq_on) { eq_proc(&c->eq, &p->eq, l, r, &l, &r); BM(2, BM_EQC); } }
         else if (m == MOD_CLIP) { if (p->clip_on) { clip_proc(&c->clip, &p->clip, l, r, &l, &r); BM(2, BM_EQC); } }
-        else if (p->route == FXR_SERIAL) { int k = m == MOD_FX1 ? 0 : 1; fxslot_run(&c->fx[k], &p->fx[k], l, r, &l, &r); BM(2, BM_FX1 + k); }
+        else if (p->route == FXR_SERIAL) {
+            int k = m == MOD_FX1 ? 0 : 1;
+            fxslot_run(&c->fx[k], &p->fx[k], l, r, &l, &r); BM(2, BM_FX1 + k);
+            if (++nfx == 2 && UNLIKELY(PF_on)) { postf_run(c, &l, &r); BM(2, BM_FIL); }   /* POST FX: after the second effect */
+        }
         else if (!done_fx) {                          /* PARALLEL: the block, where the first FX stands */
             /* out = base + (y1 - what slot 1 was fed) + (y2 - what slot 2 was fed). With no OTT in the block, both slots and the
              * base are the plain dry. With an OTT, whose output is 1.5 ms late and whose crossovers leave two allpasses (at XLO and
@@ -5841,6 +5875,7 @@ static FMX_HOT void chain_proc(chain_t *c, const chain_p *p, float inl, float in
             r = base[1] + (y[0][1] - fed[0][1]) + (y[1][1] - fed[1][1]);
             done_fx = 1;
             BM(2, BM_FX1);
+            if (UNLIKELY(PF_on)) { postf_run(c, &l, &r); BM(2, BM_FIL); }   /* POST FX: after the two effects' block */
         }
     }
     c->li = (c->li + 1) % OTT_LA;
