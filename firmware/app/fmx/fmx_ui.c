@@ -237,8 +237,9 @@ typedef struct { int *type, *mode, *slope, *cmode; float *width, *spread, *ratio
 static fref_t FR[4];                                  /* filter 1, filter 2, the granular engine's two */
 enum { FT_OFF, FT_ACID, FT_LP, FT_BP, FT_HP, FT_NOTCH, FT_DNOTCH, FT_SCREAM, FT_COMB, FT_N };
 static const char *const N_FT[FT_N] = {"OFF", "ACID", "LP", "BP", "HP", "NOTCH", "2 NOTCH", "SCREAM", "COMB"};
-static const char *const N_GFT[7] = {"OFF", "LP", "BP", "HP", "NOTCH", "2 NOTCH", "SCREAM"};
-static const int GFT_TO_FT[7] = {FT_OFF, FT_LP, FT_BP, FT_HP, FT_NOTCH, FT_DNOTCH, FT_SCREAM};
+#define GFT_N 8                                      /* the granular engine's filter types (test28: COMB too) */
+static const char *const N_GFT[GFT_N] = {"OFF", "LP", "BP", "HP", "NOTCH", "2 NOTCH", "SCREAM", "COMB"};
+static const int GFT_TO_FT[GFT_N] = {FT_OFF, FT_LP, FT_BP, FT_HP, FT_NOTCH, FT_DNOTCH, FT_SCREAM, FT_COMB};
 static int ft_of(const fref_t *r)
 {
     if (*r->type == F_OFF) return FT_OFF;
@@ -256,7 +257,7 @@ static int ft_geti(const par_t *p)
 {
     fref_t *r = p->ctx; int ft = ft_of(r), k;
     if (!r->gran) return ft;
-    for (k = 0; k < 7; k++) if (GFT_TO_FT[k] == ft) return k;
+    for (k = 0; k < GFT_N; k++) if (GFT_TO_FT[k] == ft) return k;
     return 0;
 }
 static void ft_seti(const par_t *p, int k) { fref_t *r = p->ctx; ft_set(r, r->gran ? GFT_TO_FT[k] : k); }
@@ -430,7 +431,7 @@ static int v_fx1(void) { return C.fx[1].type; }
 static void filter_pages(int k, const char *t1, const char *t2, int group_engine, int (*vf)(void))
 {
     fref_t *r = &FR[k];
-    par_t *type = pE("TYPE", 0, r->gran ? N_GFT : N_FT, r->gran ? 7 : FT_N, 0), *cut, *res, *slope, *width;
+    par_t *type = pE("TYPE", 0, r->gran ? N_GFT : N_FT, r->gran ? GFT_N : FT_N, 0), *cut, *res, *slope, *width;
     page_t *a, *b;
     int v;
     type->geti = ft_geti; type->seti = ft_seti; type->ctx = r;
@@ -475,7 +476,7 @@ static const char *const N_FPOS[3] = {"DRIVE PRE", "DRIVE MID", "DRIVE POST"};
 static const char *const N_FORD[2] = {"F1 > F2", "F2 > F1"};
 static void filter_home(int gran)
 {
-    par_t *t1 = pE("FILTER 1", 0, gran ? N_GFT : N_FT, gran ? 7 : FT_N, 0), *t2 = pE("FILTER 2", 0, gran ? N_GFT : N_FT, gran ? 7 : FT_N, 0);
+    par_t *t1 = pE("FILTER 1", 0, gran ? N_GFT : N_FT, gran ? GFT_N : FT_N, 0), *t2 = pE("FILTER 2", 0, gran ? N_GFT : N_FT, gran ? GFT_N : FT_N, 0);
     par_t *pos = pE("POSITION", gran ? &P.gr.gdistpos : &P.distpos, N_FPOS, 3, 0), *rt = pE("ROUTE", gran ? &P.gr.groute : &P.route, N_SERPAR, 2, 0);
     page_t *b;
     t1->geti = t2->geti = ft_geti; t1->seti = t2->seti = ft_seti; t1->ctx = &FR[gran ? 2 : 0]; t2->ctx = &FR[gran ? 3 : 1];

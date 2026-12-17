@@ -9,8 +9,9 @@ Segnalazioni da valutare (nessuna modifica fatta finora).
    - Il motore granulare ha un elenco suo (`N_GFT`, 7 voci) senza ACID e senza COMB, per scelta
      (commento in proto.c: "no 303 and no comb").
    - Da chiarire: su quale motore e patch manca; e se manca anche col motore sottrattivo.
-   - Richiesta: reintrodurre COMB nel granulare se la CPU lo consente, eventualmente togliendo NOTCH e 2 NOTCH
-     dal granulare per fargli spazio.
+   - **Fatto in test28:** COMB aggiunto ai due filtri del granulare (NOTCH e 2 NOTCH restano). Costo misurato
+     nell'emulatore a 230 MHz, filtro del granulare per campione: LP 24 688 cicli, COMB 693, NOTCH 1052,
+     2 NOTCH 1640. Nessuna RAM in più (la linea del comb c'era già in ogni voce).
 2. **Riverbero in autooscillazione.** Si innesca facilmente e diventa una drone machine: DAMP regola
    le frequenze del feedback. Sopra DAMP di circa 2,34 kHz l'oscillazione si ferma. Sotto questa soglia
    parte anche con DECAY al minimo.

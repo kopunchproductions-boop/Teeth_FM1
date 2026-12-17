@@ -1833,7 +1833,7 @@ static FMX_HOT2 void gvoice_on(gvoice_t *v, const gsample_t *s, const gran_p *p,
 }
 
 /* THE GRANULAR ENGINE'S FILTERS: two slots of their own, each OFF or the multimode filter in any of its modes (LP, BP, HP,
- * notch, double notch) or the scream; no 303 and no comb. They work on the sum of the grains (one filter per slot per voice,
+ * notch, double notch), the scream or (test28) the comb; no 303. They work on the sum of the grains (one filter per slot per voice,
  * whatever the number of grains). GBAL sends that sum to filter 2 (0 all to filter 1, 1 all to filter 2); GROUTE SERIAL or
  * PARALLEL as in the subtractive engine: in series what is sent to filter 2 skips filter 1, in parallel the two outputs add.
  * AND ITS DISTORTION: the subtractive's eight (GDIST, GDRIVE, GMIX, GDCHAR, GOVERSAMPLE), at the same three places (GDISTPOS):
@@ -1858,12 +1858,12 @@ static FMX_HOT2 float gran_filter(gvoice_t *v, const gran_p *p, float x)
     A = (1.0f - p->gbal) * x; B = p->gbal * x;
     if (p->ginv) { float t = A; A = B; B = t; fa = &p->gf2; sa = &v->fl[1]; fb = &p->gf1; sb = &v->fl[0]; }
     else { fa = &p->gf1; sa = &v->fl[0]; fb = &p->gf2; sb = &v->fl[1]; }
-    ya = fa->type == F_SVF ? flt_svf(sa, fa, A) : A;
+    ya = fa->type == F_SVF ? flt_svf(sa, fa, A) : fa->type == F_COMB ? flt_comb(sa, fa, A) : A;
     if (!par) {
         x = ya + B;
         if (d && dp == DP_MID) x = gran_dist(v, p, x);
-        x = fb->type == F_SVF ? flt_svf(sb, fb, x) : x;
-    } else x = ya + (fb->type == F_SVF ? flt_svf(sb, fb, B) : B);
+        x = fb->type == F_SVF ? flt_svf(sb, fb, x) : fb->type == F_COMB ? flt_comb(sb, fb, x) : x;
+    } else x = ya + (fb->type == F_SVF ? flt_svf(sb, fb, B) : fb->type == F_COMB ? flt_comb(sb, fb, B) : B);
     if (d && dp == DP_POST) x = gran_dist(v, p, x);
     return x;
 }
